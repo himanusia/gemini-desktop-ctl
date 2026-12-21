@@ -90,16 +90,49 @@ export function findSendButton(nodes) {
   );
 }
 
+export function findModelButton(nodes) {
+  const btn = nodes.find((n) => n.role === 'button' && /choose model/i.test(n.label)) || null;
+  if (!btn) return null;
+  const currentModel = btn.label.split(',')[0].trim();
+  return { ...btn, currentModel };
+}
+
+export function extractModelOptions(nodes, prevNodes = []) {
+  const isToolbarNoise = (label) => /remove from toolbar|more actions|overview panel|share conversation/i.test(label);
+  const popoverIdx = nodes.findIndex((n) => /popover/i.test(n.label));
+  let candidates = [];
+  if (popoverIdx !== -1) {
+    for (let i = popoverIdx + 1; i < nodes.length; i++) {
+      const n = nodes[i];
+      if (n.role !== 'button') {
+        if (candidates.length > 0) break;
+        continue;
+      }
+      if (isToolbarNoise(n.label)) continue;
+      candidates.push(n);
+    }
+  }
+  if (candidates.length === 0 && prevNodes.length > 0) {
+    const prevSet = new Set(prevNodes.map((n) => `${n.role}|${n.label}`));
+    candidates = nodes.filter(
+      (n) => n.role === 'button' && !prevSet.has(`${n.role}|${n.label}`) && !isToolbarNoise(n.label)
+    );
+  }
+  return candidates.map((n) => {
+    const parts = n.label.split(',').map((s) => s.trim()).filter(Boolean);
+    const name = parts[parts.length - 1] || n.label;
+    const description = parts.slice(0, -1).join(', ');
+    const selected = n.flags.some((f) => f.toLowerCase() === 'selected');
+    return { index: n.index, name, description, selected, rawLabel: n.label };
+  });
+}
+
 export function isGenerating(nodes) {
   return nodes.some(
     (n) => n.role === 'button' && /^stop response$/i.test(n.label.split(',')[0].trim())
   );
 }
 
-/**
- * Human-in-the-loop safety guard: detects approval/confirmation buttons
- * so the wrapper pauses and alerts the user instead of auto-clicking them.
- */
 export function detectApprovalPrompt(nodes) {
   const matches = nodes.filter((n) => {
     if (n.role !== 'button') return false;
@@ -145,29 +178,46 @@ export function extractSidebarChats(nodes) {
   return chats;
 }
 
+export function cleanAssistantText(raw) {
+  let text = String(raw || '')
+    .replace(/,\s*Secondary Actions:.*$/i, '')
+    .replace(/\ufffc+/g, ' ')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
+
+  // Deduplicate exact repeated halves (e.g. "391 391" or "Rome Rome" from macOS AX markdown+plain duplication)
+  const dupMatch = text.match(/^([\s\S]+?)\s+\1$/);
+  if (dupMatch && dupMatch[1].trim().length > 0) {
+    text = dupMatch[1].trim();
+  } else if (text.length > 120) {
+    const probe = text.slice(0, 40).replace(/[*#`_]/g, '').trim();
+    if (probe.length >= 20) {
+      const dupAt = text.indexOf(probe, Math.floor(text.length * 0.35));
+      if (dupAt > 40) {
+        text = text.slice(0, dupAt).trim();
+      }
+    }
+  }
+  return text;
+}
+
 export function extractConversationTurns(nodes) {
-  // Collect user headings and assistant text blocks inside the transcript table rows
   const turns = [];
   for (const n of nodes) {
     if (n.role === 'heading' && n.label) {
-      turns.push({ role: 'user', index: n.index, text: n.label });
+      turns.push({ role: 'user', index: n.index, text: n.label.replace(/\ufffc+/g, '').trim() });
     } else if (n.role === 'text' && n.label && n.label.length > 0) {
-      let text = n.label.replace(/,\s*Secondary Actions:.*$/i, '').trim();
-      // macOS AX for Gemini Desktop often duplicates markdown + plain text side-by-side.
-      // If the first 40 chars reappear later in the string, keep the first (markdown) half.
-      if (text.length > 120) {
-        const probe = text.slice(0, 40).replace(/[*#`_]/g, '').trim();
-        if (probe.length >= 20) {
-          const dupAt = text.indexOf(probe, Math.floor(text.length * 0.35));
-          if (dupAt > 40) {
-            text = text.slice(0, dupAt).trim();
-          }
-        }
-      }
-      turns.push({ role: 'assistant', index: n.index, text });
+      const text = cleanAssistantText(n.label);
+      if (text) turns.push({ role: 'assistant', index: n.index, text });
     }
   }
   return turns;
+}
+
+export function extractFirstUserHeading(nodes) {
+  const turns = extractConversationTurns(nodes);
+  const firstUser = turns.find((t) => t.role === 'user');
+  return firstUser ? firstUser.text : null;
 }
 
 export function extractLastReply(nodes) {

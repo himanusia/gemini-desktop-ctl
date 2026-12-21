@@ -54,7 +54,7 @@ export class OrcaComputerBackend {
     return this._run('list-windows', ['--app', this.app]);
   }
 
-  getAppState({ maxElements = 300, query = null } = {}) {
+  getAppState({ maxElements = 350, query = null } = {}) {
     const args = [...this._targetArgs(), '--no-screenshot', '--max-elements', String(maxElements)];
     if (query) {
       args.push('--query', query);
@@ -62,19 +62,13 @@ export class OrcaComputerBackend {
     return this._run('get-app-state', args);
   }
 
-  clickElement(elementIndex, { snapshotId = null } = {}) {
-    const args = [...this._targetArgs(), '--no-screenshot', '--element', String(elementIndex)];
-    if (snapshotId) {
-      args.push('--snapshot-id', snapshotId);
-    }
+  clickElement(elementIndex) {
+    const args = [...this._targetArgs(), '--no-screenshot', '--element-index', String(elementIndex)];
     return this._run('click', args);
   }
 
-  setValue(elementIndex, text, { snapshotId = null } = {}) {
-    const args = [...this._targetArgs(), '--no-screenshot', '--element', String(elementIndex), '--text-stdin'];
-    if (snapshotId) {
-      args.push('--snapshot-id', snapshotId);
-    }
+  setValue(elementIndex, text) {
+    const args = [...this._targetArgs(), '--no-screenshot', '--element-index', String(elementIndex), '--value-stdin'];
     return this._run('set-value', args, { stdin: text });
   }
 

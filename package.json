@@ -1,0 +1,12 @@
+{
+  "name": "gemini-desktop-ctl",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "High-level CLI wrapper for controlling Gemini Desktop on macOS via pluggable computer-use backends (default: orca computer).",
+  "bin": {
+    "gemini-desktop-ctl": "./bin/gemini-desktop-ctl.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

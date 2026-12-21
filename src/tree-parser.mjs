@@ -133,6 +133,33 @@ export function isGenerating(nodes) {
   );
 }
 
+
+const SESSION_ERROR_TEXT_RE = /(couldn[’']t continue this session|session ended unexpectedly|something went wrong|restart the conversation from an earlier message)/i;
+const RETRY_BUTTON_RE = /^(try again|retry)$/i;
+const GO_BACK_BUTTON_RE = /^go back$/i;
+
+export function detectSessionError(nodes) {
+  const retryBtn = nodes.find(
+    (n) => n.role === 'button' && RETRY_BUTTON_RE.test(n.label.split(',')[0].trim())
+  ) || null;
+  const goBackBtn = nodes.find(
+    (n) => n.role === 'button' && GO_BACK_BUTTON_RE.test(n.label.split(',')[0].trim())
+  ) || null;
+  const errorNode = nodes.find(
+    (n) =>
+      (n.role === 'text' || n.role === 'static text' || n.role === 'container' || n.role === 'heading') &&
+      SESSION_ERROR_TEXT_RE.test(n.label)
+  ) || null;
+
+  const hasError = Boolean(errorNode || retryBtn);
+  return {
+    hasError,
+    message: errorNode ? errorNode.label.replace(/,\s*Secondary Actions:.*$/i, '').trim() : (retryBtn ? 'Session error (Try again button detected)' : null),
+    retryButton: retryBtn ? { index: retryBtn.index, label: retryBtn.label } : null,
+    goBackButton: goBackBtn ? { index: goBackBtn.index, label: goBackBtn.label } : null,
+  };
+}
+
 export function detectApprovalPrompt(nodes) {
   const matches = nodes.filter((n) => {
     if (n.role !== 'button') return false;

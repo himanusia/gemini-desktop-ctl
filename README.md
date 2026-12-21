@@ -12,6 +12,7 @@ High-level, backend-agnostic, concurrency-safe CLI wrapper and skill for orchest
   - Uses macOS Accessibility `setValue` first so it never clobbers your system clipboard.
 - **Model switching**: Inspect (`list-models`), switch (`set-model <name>`), or spawn directly on a specific model (`spawn --model <name>`).
 - **Explicit human-in-the-loop approval**: Detects Accept/Approve/Allow buttons and supports passive alerts (`--notify-approval`) or explicit Telegram inline confirmation (`--tg-confirm` via `tg-notify --approve`). Never auto-accepts silently.
+- **Session crash auto-recovery**: Detects Gemini Desktop `"Couldn't continue this session"` / `"Try again"` error cards during `wait`, `poll`, and `read`, automatically clicks **Try again** with bounded backoff (`--max-retries <n>`, default `2`, or `--no-auto-retry`), and marks the agent `failed` if retries are exhausted. Also provides a manual `retry` command.
 - **Backend-agnostic architecture**: UI automation is isolated behind `src/backends/orca-computer.mjs`, making it straightforward to add other macOS Accessibility/OS backends later.
 
 ## Installation

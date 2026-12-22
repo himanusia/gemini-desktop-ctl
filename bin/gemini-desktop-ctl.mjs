@@ -46,27 +46,29 @@ function parseArgs(argv) {
   return { command: positional[0] || 'help', args: positional.slice(1), flags };
 }
 
-function notifyApproval(windowTitle, buttons) {
+function sendTgNotify(msg, topic = 'Reports & General') {
   const tgNotify = process.env.TG_NOTIFY_BIN || path.join(os.homedir(), '.local', 'bin', 'tg-notify');
-  const labels = buttons.map((b) => b.label).join(', ');
-  const msg = `Gemini Desktop menunggu persetujuan di "${windowTitle}": [${labels}]. Silakan review dan klik manual.`;
   try {
-    execFileSync(tgNotify, ['--topic', 'Reports & General', msg], { stdio: 'ignore', timeout: 15000 });
+    execFileSync(tgNotify, ['--topic', topic, msg], { stdio: 'ignore', timeout: 15000 });
     return true;
   } catch {
     return false;
   }
 }
 
-function notifyError(windowTitle, message, retries) {
-  const tgNotify = process.env.TG_NOTIFY_BIN || path.join(os.homedir(), '.local', 'bin', 'tg-notify');
+function notifyApproval(windowTitle, buttons, topic = 'Reports & General') {
+  const labels = buttons.map((b) => b.label).join(', ');
+  const msg = `Gemini Desktop menunggu persetujuan di "${windowTitle}": [${labels}]. Silakan review dan klik manual.`;
+  return sendTgNotify(msg, topic);
+}
+
+function notifyError(windowTitle, message, retries, topic = 'Reports & General') {
   const msg = `Gemini Desktop session error di "${windowTitle}" setelah ${retries}x retry: ${message}`;
-  try {
-    execFileSync(tgNotify, ['--topic', 'Reports & General', msg], { stdio: 'ignore', timeout: 15000 });
-    return true;
-  } catch {
-    return false;
-  }
+  return sendTgNotify(msg, topic);
+}
+
+function notifyDone(summary, topic = 'Reports & General') {
+  return sendTgNotify(summary, topic);
 }
 
 function createBackend(flags) {
@@ -361,7 +363,7 @@ async function healMissingAgents(backend, { namespace = 'default', allNamespaces
   return allNamespaces ? reg.agents : reg.agents.filter((a) => (a.namespace || 'default') === namespace);
 }
 
-async function handleApprovalGate(backend, snap, approval, { notify = false, tgConfirm = false } = {}) {
+async function handleApprovalGate(backend, snap, approval, { notify = false, tgConfirm = false, topic = 'Reports & General' } = {}) {
   if (tgConfirm) {
     const res = await requestTelegramConfirmation({
       windowTitle: snap.window?.title || 'Gemini',
@@ -382,13 +384,13 @@ async function handleApprovalGate(backend, snap, approval, { notify = false, tgC
     }
     return { resolved: false, decision: res.decision, reqId: res.reqId };
   }
-  const notified = notify ? notifyApproval(snap.window?.title || 'Gemini', approval.buttons) : false;
+  const notified = notify ? notifyApproval(snap.window?.title || 'Gemini', approval.buttons, topic) : false;
   return { resolved: false, decision: 'pending', notified };
 }
 
 async function waitUntilDone(
   backend,
-  { timeoutMs = 120000, pollMs = 1500, notify = false, tgConfirm = false, maxRetries = 2 } = {}
+  { timeoutMs = 120000, pollMs = 1500, notify = false, tgConfirm = false, notifyDone: shouldNotifyDone = false, topic = 'Reports & General', maxRetries = 2 } = {}
 ) {
   const deadline = Date.now() + timeoutMs;
   let sawGenerating = false;
@@ -399,7 +401,7 @@ async function waitUntilDone(
 
     const approval = detectApprovalPrompt(nodes);
     if (approval.pending) {
-      const gate = await handleApprovalGate(backend, snap, approval, { notify, tgConfirm });
+      const gate = await handleApprovalGate(backend, snap, approval, { notify, tgConfirm, topic });
       if (gate.resolved) continue;
       return {
         status: 'awaiting_approval',
@@ -425,7 +427,7 @@ async function waitUntilDone(
         await sleep(1500 * retries);
         continue;
       }
-      const notified = notify ? notifyError(snap.window?.title || 'Gemini', sessionErr.message || 'Session failed', retries) : false;
+      const notified = notify ? notifyError(snap.window?.title || 'Gemini', sessionErr.message || 'Session failed', retries, topic) : false;
       return {
         status: 'failed',
         windowTitle: snap.window?.title || '',
@@ -440,17 +442,25 @@ async function waitUntilDone(
       sawGenerating = true;
     } else if (sawGenerating || Date.now() > deadline - timeoutMs + 3000) {
       const reply = extractLastReply(nodes);
+      const winTitle = snap.window?.title || 'Gemini';
+      const notifiedDone = shouldNotifyDone
+        ? notifyDone(`Gemini Desktop selesai di "${winTitle}".`, topic)
+        : false;
       return {
         status: 'completed',
-        windowTitle: snap.window?.title || '',
+        windowTitle: winTitle,
         retries,
+        notifiedDone,
         reply: reply ? reply.text : null,
       };
     }
     await sleep(pollMs);
   }
 
-  return { status: 'timeout', retries };
+  const notifiedDone = shouldNotifyDone
+    ? notifyDone(`Gemini Desktop wait timeout setelah ${Math.round(timeoutMs / 1000)}s.`, topic)
+    : false;
+  return { status: 'timeout', retries, notifiedDone };
 }
 
 async function main() {
@@ -459,8 +469,9 @@ async function main() {
   const namespace = flags.namespace || process.env.GEMINI_CTL_NAMESPACE || 'default';
   const allNamespaces = Boolean(flags['all-namespaces']);
   const maxRetries = flags['no-auto-retry'] ? 0 : (flags['max-retries'] != null ? Number(flags['max-retries']) : 2);
+  const notifyTopic = flags.topic || process.env.GEMINI_CTL_NOTIFY_TOPIC || 'Reports & General';
 
-  if (command === 'help' || command === '-h' || command === '--help') {
+  if (command === 'help' || command === '-h' || command === '--help' || flags.help || flags.h) {
     console.log(`gemini-desktop-ctl — Concurrency-Safe High-Level CLI & Multi-Agent Tracker for Gemini Desktop
 
 Single-Chat & Model Commands:
@@ -470,8 +481,8 @@ Single-Chat & Model Commands:
   gemini-desktop-ctl list-chats [--json]
   gemini-desktop-ctl switch-chat "<query>" [--json]
   gemini-desktop-ctl new-chat [--json]
-  gemini-desktop-ctl send "<prompt>" [--new-chat] [--model <name>] [--wait] [--timeout <ms>] [--notify-approval | --tg-confirm] [--max-retries <n> | --no-auto-retry] [--json]
-  gemini-desktop-ctl wait [--timeout <ms>] [--notify-approval | --tg-confirm] [--max-retries <n> | --no-auto-retry] [--json]
+  gemini-desktop-ctl send "<prompt>" [--new-chat] [--model <name>] [--wait] [--timeout <ms>] [--notify-approval | --tg-confirm] [--notify-done] [--topic "<name>"] [--max-retries <n> | --no-auto-retry] [--json]
+  gemini-desktop-ctl wait [--timeout <ms>] [--notify-approval | --tg-confirm] [--notify-done] [--topic "<name>"] [--max-retries <n> | --no-auto-retry] [--json]
   gemini-desktop-ctl read-reply [--json]
   gemini-desktop-ctl retry [--json]
 
@@ -479,7 +490,7 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
   gemini-desktop-ctl spawn [--namespace <ns>] [--name <id>] [--model <name>] "<prompt>" [--return-to-prev] [--json]
   gemini-desktop-ctl agents [--namespace <ns> | --all-namespaces] [--sync] [--json]
   gemini-desktop-ctl rename-agent <old-id> <new-id> [--namespace <ns>] [--json]
-  gemini-desktop-ctl poll [<id> | --all] [--namespace <ns>] [--timeout <ms>] [--read] [--return-to "<title>"] [--json]
+  gemini-desktop-ctl poll [<id> | --all] [--namespace <ns>] [--timeout <ms>] [--read] [--notify-approval | --tg-confirm] [--notify-done] [--topic "<name>"] [--return-to "<title>"] [--json]
   gemini-desktop-ctl read <id> [--namespace <ns>] [--return-to "<title>"] [--json]
   gemini-desktop-ctl clear-agents [--namespace <ns> | --all-namespaces] [--completed-only] [--json]`);
     process.exit(0);
@@ -747,18 +758,30 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
 
       const stillRunning = tracked.filter((a) => a.status === 'running' || a.status === 'spawning');
       if (stillRunning.length === 0) {
-        if (flags.read) {
-          await withUiLock(`poll-read:${namespace}`, async () => {
-            for (const a of tracked) {
-              if (a.sidebarIndex != null || (a.chatTitle && !a.chatTitle.startsWith('(pending:'))) {
-                try {
-                  const matched = await switchToChatTitle(backend, a.chatTitle, a.sidebarIndex);
-                  let reply = null;
-                  let retries = a.retryCount || 0;
-                  let finalStatus = 'completed';
-                  let lastError = null;
+        let anyReopened = false;
+        let anyAwaitingApproval = false;
+        const shouldInspect = Boolean(flags.read || flags['notify-approval'] || flags['tg-confirm']);
+        if (shouldInspect) {
+          for (const a of tracked) {
+            if (a.sidebarIndex != null || (a.chatTitle && !a.chatTitle.startsWith('(pending:'))) {
+              try {
+                let matched = null;
+                let reply = null;
+                let retries = a.retryCount || 0;
+                let finalStatus = 'completed';
+                let lastError = null;
+                let pendingApproval = null;
+
+                await withUiLock(`poll-inspect:${namespace}:${a.id}`, async () => {
+                  matched = await switchToChatTitle(backend, a.chatTitle, a.sidebarIndex);
                   for (let attempt = 0; attempt < 12; attempt++) {
                     const snapRes = getSnapshot(backend, 350);
+                    const approval = detectApprovalPrompt(snapRes.nodes);
+                    if (approval.pending) {
+                      pendingApproval = { snap: snapRes.snap, approval };
+                      finalStatus = 'awaiting_approval';
+                      break;
+                    }
                     const sErr = detectSessionError(snapRes.nodes);
                     if (sErr.hasError) {
                       if (retries < maxRetries && sErr.retryButton) {
@@ -775,33 +798,65 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
                     if (reply && !isGenerating(snapRes.nodes)) break;
                     await sleep(800);
                   }
-                  upsertAgent(
-                    {
-                      id: a.id,
-                      namespace,
-                      chatTitle: matched.title,
-                      sidebarIndex: matched.index,
-                      reply: finalStatus === 'failed' ? null : (reply?.text || null),
-                      retryCount: retries,
-                      lastError,
-                      status: finalStatus,
-                    },
-                    { namespace }
+                });
+
+                if (pendingApproval) {
+                  const gate = await handleApprovalGate(
+                    backend,
+                    pendingApproval.snap,
+                    pendingApproval.approval,
+                    { notify: Boolean(flags['notify-approval']), tgConfirm: Boolean(flags['tg-confirm']), topic: notifyTopic }
                   );
-                } catch (e) {
-                  upsertAgent({ id: a.id, namespace, readError: e.message }, { namespace });
+                  if (gate.resolved) {
+                    finalStatus = 'running';
+                    anyReopened = true;
+                  } else {
+                    anyAwaitingApproval = true;
+                  }
                 }
+
+                upsertAgent(
+                  {
+                    id: a.id,
+                    namespace,
+                    chatTitle: matched ? matched.title : a.chatTitle,
+                    sidebarIndex: matched ? matched.index : a.sidebarIndex,
+                    reply: finalStatus === 'completed' ? (reply?.text || null) : null,
+                    retryCount: retries,
+                    lastError,
+                    status: finalStatus,
+                  },
+                  { namespace }
+                );
+              } catch (e) {
+                upsertAgent({ id: a.id, namespace, readError: e.message }, { namespace });
               }
             }
-            if (flags['return-to']) {
+          }
+          if (flags['return-to']) {
+            await withUiLock(`poll-return:${namespace}`, async () => {
               try {
                 await switchToChatTitle(backend, flags['return-to']);
               } catch {}
-            }
-          });
+            });
+          }
         }
+
+        if (anyReopened) {
+          await sleep(1500);
+          continue;
+        }
+
         const finalAgents = targetId ? [getAgent(targetId, { namespace })] : listAgents({ namespace });
-        out({ ok: true, namespace, status: 'completed', agents: finalAgents }, asJson);
+        if (anyAwaitingApproval) {
+          out({ ok: false, namespace, status: 'awaiting_approval', agents: finalAgents }, asJson);
+          process.exit(2);
+        }
+        const summary = finalAgents.map((a) => `${a.id}=${a.status}`).join(', ');
+        const notifiedDone = flags['notify-done']
+          ? notifyDone(`Gemini Desktop poll [${namespace}] selesai: ${summary}`, notifyTopic)
+          : false;
+        out({ ok: true, namespace, status: 'completed', notifiedDone, agents: finalAgents }, asJson);
         return;
       }
 
@@ -809,7 +864,11 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
     }
 
     const finalAgents = targetId ? [getAgent(targetId, { namespace })] : listAgents({ namespace });
-    out({ ok: false, namespace, status: 'timeout', agents: finalAgents }, asJson);
+    const summary = finalAgents.map((a) => `${a.id}=${a.status}`).join(', ');
+    const notifiedDone = flags['notify-done']
+      ? notifyDone(`Gemini Desktop poll [${namespace}] timeout (${Math.round(timeoutMs / 1000)}s): ${summary}`, notifyTopic)
+      : false;
+    out({ ok: false, namespace, status: 'timeout', notifiedDone, agents: finalAgents }, asJson);
     process.exit(124);
   }
 
@@ -920,6 +979,8 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
       timeoutMs: flags.timeout ? Number(flags.timeout) : 120000,
       notify: Boolean(flags['notify-approval']),
       tgConfirm: Boolean(flags['tg-confirm']),
+      notifyDone: Boolean(flags['notify-done']),
+      topic: notifyTopic,
       maxRetries,
     });
     out({ ok: waitResult.status === 'completed', ...waitResult }, asJson);
@@ -934,6 +995,8 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
       timeoutMs: flags.timeout ? Number(flags.timeout) : 120000,
       notify: Boolean(flags['notify-approval']),
       tgConfirm: Boolean(flags['tg-confirm']),
+      notifyDone: Boolean(flags['notify-done']),
+      topic: notifyTopic,
       maxRetries,
     });
     out({ ok: waitResult.status === 'completed', ...waitResult }, asJson);

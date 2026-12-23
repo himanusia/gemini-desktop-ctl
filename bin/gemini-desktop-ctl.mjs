@@ -26,6 +26,7 @@ import {
 import { loadRegistry, saveRegistry, upsertAgent, listAgents, getAgent, clearAgents } from '../src/registry.mjs';
 import { withUiLock } from '../src/lock.mjs';
 import { requestTelegramConfirmation } from '../src/telegram-confirm.mjs';
+import { discoverPlugins, resolvePlugin, execPlugin } from '../src/plugins.mjs';
 
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
@@ -1325,6 +1326,27 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
       console.log(reply ? reply.text : '(no assistant reply found)');
     }
     return;
+  }
+
+  if (command === 'plugins') {
+    const plugins = discoverPlugins();
+    if (asJson) {
+      out({ ok: true, count: plugins.length, plugins }, true);
+    } else if (plugins.length === 0) {
+      console.log('(no external plugins found in ~/.config/gemini-desktop-ctl/plugins or PATH)');
+    } else {
+      for (const p of plugins) {
+        console.log(`- ${p.name} (${p.path})`);
+      }
+    }
+    return;
+  }
+
+  const plugin = resolvePlugin(command);
+  if (plugin) {
+    const rawRest = process.argv.slice(3);
+    const exitCode = execPlugin(plugin, rawRest, process.argv[1]);
+    process.exit(exitCode);
   }
 
   throw new Error(`Unknown command "${command}". Run "gemini-desktop-ctl --help".`);

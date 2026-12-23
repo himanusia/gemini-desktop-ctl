@@ -30,7 +30,7 @@ const ROLE_PREFIXES = [
   'menu',
 ];
 
-const APPROVAL_BUTTON_RE = /^(accept|approve|approve & continue|allow|allow once|allow always|allow access|confirm|connect|grant access|connect folder|run command|yes, allow)$/i;
+const APPROVAL_BUTTON_RE = /^(accept|approve|approve & continue|allow|allow once|allow always|allow access|confirm|connect|grant access|connect folder|run command|yes, allow|izinkan|izinkan sekali|izinkan selalu|setujui|jalankan|hubungkan|konfirmasi)$/i;
 
 export function parseTree(treeText = '') {
   const nodes = [];

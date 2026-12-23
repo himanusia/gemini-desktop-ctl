@@ -108,7 +108,10 @@ export function findModelButton(nodes) {
 }
 
 export function extractModelOptions(nodes, prevNodes = []) {
-  const isToolbarNoise = (label) => /remove from toolbar|more actions|overview panel|share conversation/i.test(label);
+  const isToolbarNoise = (label) =>
+    /remove from toolbar|more actions|overview panel|share conversation|copy table|copy response|good response|bad response|view backups|thinking it through|^open$|^completed$/i.test(
+      label
+    );
   const popoverIdx = nodes.findIndex((n) => /popover/i.test(n.label));
   let candidates = [];
   if (popoverIdx !== -1) {
@@ -125,7 +128,11 @@ export function extractModelOptions(nodes, prevNodes = []) {
   if (candidates.length === 0 && prevNodes.length > 0) {
     const prevSet = new Set(prevNodes.map((n) => `${n.role}|${n.label}`));
     candidates = nodes.filter(
-      (n) => n.role === 'button' && !prevSet.has(`${n.role}|${n.label}`) && !isToolbarNoise(n.label)
+      (n) =>
+        n.role === 'button' &&
+        !prevSet.has(`${n.role}|${n.label}`) &&
+        !isToolbarNoise(n.label) &&
+        (n.label.includes(',') || /\b(helium|neon|carbon|flash|pro|ultra|gemini)\b/i.test(n.label))
     );
   }
   return candidates.map((n) => {
@@ -366,37 +373,75 @@ export function cleanAssistantText(raw) {
   return text;
 }
 
-const CONTAINER_CHROME_RE = /^(chat turn navigation|popover|sidebar|toolbar|secondary actions:|gemini is ai and can make mistakes\.?|gemini can make mistakes)/i;
-const FOOTER_DISCLAIMER_RE = /^(gemini is ai and can make mistakes\.?|gemini can make mistakes[\s\S]*)$/i;
+const CONTAINER_CHROME_RE = /^(chat turn navigation|popover|sidebar|toolbar|secondary actions:|gemini is ai and can make mistakes\.?|gemini can make mistakes|text:\s*memeriksa|view backups)/i;
+const FOOTER_DISCLAIMER_RE = /^(gemini is ai and can make mistakes\.?|gemini can make mistakes[\s\S]*|info|view backups|files in your connected folders are backed up[\s\S]*|thinking it through|completed)$/i;
+const TIMESTAMP_ONLY_RE = /^\d{1,2}\s+[A-Za-z]{3,9}\s+at\s+\d{1,2}[.:]\d{2}\s*(AM|PM)?$/i;
 
 export function extractConversationTurns(nodes) {
-  const rawTurns = [];
-  for (const n of nodes) {
+  const sidebar = getSidebarIndexRange(nodes);
+  const inSidebar = (pos) => sidebar.start !== -1 && pos >= sidebar.start && pos <= sidebar.end;
+
+  const rawBlocks = [];
+  for (let i = 0; i < nodes.length; i++) {
+    if (inSidebar(i)) continue;
+    const n = nodes[i];
     if (n.role === 'heading' && n.label) {
       const text = n.label.replace(/\ufffc+/g, '').trim();
-      if (text) rawTurns.push({ role: 'user', index: n.index, text });
+      if (text && !FOOTER_DISCLAIMER_RE.test(text)) {
+        rawBlocks.push({ role: 'user', index: n.index, text });
+      }
+    } else if (n.role === 'image' && n.label) {
+      const lbl = cleanAssistantText(n.label);
+      if (lbl && !/^(avatar|icon|logo|profile)$/i.test(lbl)) {
+        rawBlocks.push({ role: 'assistant', index: n.index, text: `![Image: ${lbl}]` });
+      }
+    } else if (n.role === 'link' && n.label) {
+      const lbl = cleanAssistantText(n.label);
+      if (lbl && !FOOTER_DISCLAIMER_RE.test(lbl)) {
+        rawBlocks.push({ role: 'assistant', index: n.index, text: `🔗 ${lbl}`, isLink: true });
+      }
     } else if (n.role === 'text' && n.label && n.label.length > 0) {
       const text = cleanAssistantText(n.label);
-      if (text && !FOOTER_DISCLAIMER_RE.test(text)) rawTurns.push({ role: 'assistant', index: n.index, text });
+      if (!text || FOOTER_DISCLAIMER_RE.test(text) || TIMESTAMP_ONLY_RE.test(text)) continue;
+      // Detect file attachment chip (filename followed by timestamp or "Open" button within next 2 nodes)
+      const next1 = nodes[i + 1];
+      const next2 = nodes[i + 2];
+      const isFileChip =
+        text.length <= 80 &&
+        /\.[a-z0-9]{1,8}$/i.test(text) &&
+        ((next1?.role === 'button' && /^open$/i.test(next1.label)) ||
+          (next2?.role === 'button' && /^open$/i.test(next2.label)));
+      rawBlocks.push({
+        role: 'assistant',
+        index: n.index,
+        text: isFileChip ? `📎 ${text}` : text,
+      });
     } else if (n.role === 'container' && n.label && !CONTAINER_CHROME_RE.test(n.label)) {
       const text = cleanAssistantText(n.label);
-      if (text && text.length >= 20 && !FOOTER_DISCLAIMER_RE.test(text)) {
-        rawTurns.push({ role: 'assistant', index: n.index, text });
+      if (text && text.length >= 20 && !FOOTER_DISCLAIMER_RE.test(text) && !/^Text:\s*/i.test(text)) {
+        rawBlocks.push({ role: 'assistant', index: n.index, text });
       }
     }
   }
-  // Deduplicate adjacent overlapping assistant nodes (e.g. container + child text)
+
+  // Group consecutive assistant blocks into a single turn with paragraph breaks while deduplicating overlaps
   const turns = [];
-  for (const t of rawTurns) {
+  for (const b of rawBlocks) {
     const prev = turns[turns.length - 1];
-    if (prev && prev.role === t.role) {
-      if (prev.text === t.text || prev.text.includes(t.text)) continue;
-      if (t.text.includes(prev.text)) {
-        turns[turns.length - 1] = t;
+    if (prev && prev.role === 'assistant' && b.role === 'assistant') {
+      if (prev.text === b.text || prev.text.includes(b.text)) continue;
+      if (b.isLink && prev.text.includes(b.text.replace(/^🔗\s*/, ''))) continue;
+      if (b.text.includes(prev.text)) {
+        prev.text = b.text;
+        prev.index = b.index;
         continue;
       }
+      prev.text = `${prev.text}\n\n${b.text}`;
+      prev.index = b.index;
+      continue;
     }
-    turns.push(t);
+    if (prev && prev.role === 'user' && b.role === 'user' && prev.text === b.text) continue;
+    turns.push({ role: b.role, index: b.index, text: b.text });
   }
   return turns;
 }

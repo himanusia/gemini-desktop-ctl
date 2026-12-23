@@ -30,7 +30,7 @@ const ROLE_PREFIXES = [
   'menu',
 ];
 
-const APPROVAL_BUTTON_RE = /^(accept|approve|allow|allow once|allow always|confirm|grant access|connect folder|run command|yes, allow)$/i;
+const APPROVAL_BUTTON_RE = /^(accept|approve|approve & continue|allow|allow once|allow always|allow access|confirm|connect|grant access|connect folder|run command|yes, allow)$/i;
 
 export function parseTree(treeText = '') {
   const nodes = [];
@@ -70,6 +70,16 @@ export function parseTree(treeText = '') {
 
 export function findNewChatButton(nodes) {
   return nodes.find((n) => n.role === 'button' && /^new chat$/i.test(n.label)) || null;
+}
+
+export function findModeButton(nodes, mode = 'task') {
+  const target = String(mode || 'task').trim().toLowerCase();
+  const re = target === 'chat' ? /^chat$/i : /^task$/i;
+  const btn =
+    nodes.find((n) => n.role === 'button' && re.test(n.label.split(',')[0].trim())) || null;
+  if (!btn) return null;
+  const selected = btn.flags.some((f) => f.toLowerCase() === 'selected');
+  return { ...btn, mode: target, selected };
 }
 
 export function findInputBox(nodes) {
@@ -228,7 +238,7 @@ export function cleanAssistantText(raw) {
   return text;
 }
 
-const CONTAINER_CHROME_RE = /^(chat turn navigation|popover|sidebar|toolbar)/i;
+const CONTAINER_CHROME_RE = /^(chat turn navigation|popover|sidebar|toolbar|secondary actions:)/i;
 
 export function extractConversationTurns(nodes) {
   const turns = [];

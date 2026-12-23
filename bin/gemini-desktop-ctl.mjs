@@ -11,6 +11,7 @@ import {
 import {
   parseTree,
   findNewChatButton,
+  findModeButton,
   findInputBox,
   findSendButton,
   findModelButton,
@@ -34,6 +35,7 @@ const BOOLEAN_FLAGS = new Set([
   'json',
   'wait',
   'new-chat',
+  'chat',
   'return-to-prev',
   'all',
   'all-namespaces',
@@ -241,6 +243,32 @@ async function setModelInternal(backend, query) {
 
 function isStaleElementError(err) {
   return /stale|element_not_found/i.test(String(err?.message || err || ''));
+}
+
+async function ensureNewChatMode(backend, mode = 'task') {
+  const targetMode = String(mode || 'task').trim().toLowerCase() === 'chat' ? 'chat' : 'task';
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const { nodes } = await getSnapshot(backend, 350);
+    const modeBtn = findModeButton(nodes, targetMode);
+    if (!modeBtn) {
+      return { mode: targetMode, found: false, changed: false };
+    }
+    if (modeBtn.selected) {
+      return { mode: targetMode, found: true, changed: false, elementIndex: modeBtn.index };
+    }
+    try {
+      await backend.clickElement(modeBtn.index);
+      await sleep(350);
+      return { mode: targetMode, found: true, changed: true, elementIndex: modeBtn.index };
+    } catch (err) {
+      if (attempt === 0 && isStaleElementError(err)) {
+        await sleep(250);
+        continue;
+      }
+      throw err;
+    }
+  }
+  return { mode: targetMode, found: false, changed: false };
 }
 
 async function switchToChatTitle(backend, query, preferredIndex = null) {
@@ -799,7 +827,8 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
       if (!btn) throw new Error('Could not find "New chat" button in Gemini Desktop.');
       await backend.clickElement(btn.index);
       await sleep(500);
-      return { ok: true, action: 'new-chat', clickedElement: btn.index, waitedMs };
+      const modeRes = await ensureNewChatMode(backend, flags.chat ? 'chat' : 'task');
+      return { ok: true, action: 'new-chat', mode: modeRes.mode, modeChanged: modeRes.changed, clickedElement: btn.index, waitedMs };
     });
     out(result, asJson);
     return;
@@ -843,6 +872,7 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
       if (!newBtn) throw new Error('Could not find "New chat" button in Gemini Desktop.');
       await backend.clickElement(newBtn.index);
       await sleep(600);
+      await ensureNewChatMode(backend, flags.chat ? 'chat' : 'task');
 
       let modelUsed = null;
       if (flags.model) {
@@ -1150,6 +1180,7 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
         if (!btn) throw new Error('Could not find "New chat" button in Gemini Desktop.');
         await backend.clickElement(btn.index);
         await sleep(600);
+        await ensureNewChatMode(backend, flags.chat ? 'chat' : 'task');
       }
 
       if (flags.model) {

@@ -46,6 +46,7 @@ const BOOLEAN_FLAGS = new Set([
   'notify-done',
   'no-auto-retry',
   'completed-only',
+  'yes',
   'help',
   'h',
 ]);
@@ -242,7 +243,7 @@ async function setModelInternal(backend, query) {
 }
 
 function isStaleElementError(err) {
-  return /stale|element_not_found/i.test(String(err?.message || err || ''));
+  return /stale|element_not_found|element_not_clickable/i.test(String(err?.message || err || ''));
 }
 
 async function ensureNewChatMode(backend, mode = 'task') {
@@ -762,6 +763,90 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
       await sleep(600);
       return { ok: true, action: 'retry', clickedElement: err.retryButton.index, windowTitle: snap.window?.title || '', waitedMs };
     });
+    out(res, asJson);
+    if (!res.ok) process.exit(1);
+    return;
+  }
+
+  if (command === 'approve') {
+    const chatQuery = flags.chat && typeof flags.chat === 'string' ? flags.chat : (args.join(' ').trim() || null);
+    const tgConfirm = Boolean(flags['tg-confirm']);
+    const directYes = Boolean(flags.yes);
+    const returnTo = flags['return-to'] || null;
+
+    const res = await withUiLock(`approve:${chatQuery || 'active'}`, async ({ waitedMs }) => {
+      let prevChat = null;
+      if (chatQuery) {
+        const before = await getSnapshot(backend, 350);
+        prevChat = extractSidebarChats(before.nodes).find((c) => c.selected)?.title || null;
+        await switchToChatTitle(backend, chatQuery);
+      }
+
+      const { snap, nodes } = await getSnapshot(backend, 350);
+      const approval = detectApprovalPrompt(nodes);
+      const windowTitle = snap.window?.title || '';
+
+      if (!approval.pending) {
+        if (returnTo || (flags['return-to-prev'] && prevChat)) {
+          try { await switchToChatTitle(backend, returnTo || prevChat); } catch {}
+        }
+        return { ok: false, action: 'approve', status: 'no_approval_pending', windowTitle, waitedMs };
+      }
+
+      if (directYes) {
+        let clicked = null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const cur = attempt === 0 ? { nodes } : await getSnapshot(backend, 350);
+          const curAp = detectApprovalPrompt(cur.nodes);
+          const target = curAp.buttons[0];
+          if (!target) break;
+          try {
+            await backend.clickElement(target.index);
+            await sleep(600);
+            clicked = target;
+            break;
+          } catch (err) {
+            if (attempt === 0 && isStaleElementError(err)) {
+              await sleep(250);
+              continue;
+            }
+            throw err;
+          }
+        }
+        if (returnTo || (flags['return-to-prev'] && prevChat)) {
+          try { await switchToChatTitle(backend, returnTo || prevChat); } catch {}
+        }
+        return { ok: Boolean(clicked), action: 'approve', decision: 'approve', clicked, windowTitle, waitedMs };
+      }
+
+      if (tgConfirm) {
+        const gate = await requestTelegramConfirmation({
+          windowTitle,
+          buttons: approval.buttons,
+          topic: notifyTopic,
+        });
+        let clicked = null;
+        if (gate.decision === 'approve') {
+          const fresh = await getSnapshot(backend, 350);
+          const freshAp = detectApprovalPrompt(fresh.nodes);
+          if (freshAp.buttons[0]) {
+            await backend.clickElement(freshAp.buttons[0].index);
+            await sleep(600);
+            clicked = freshAp.buttons[0];
+          }
+        }
+        if (returnTo || (flags['return-to-prev'] && prevChat)) {
+          try { await switchToChatTitle(backend, returnTo || prevChat); } catch {}
+        }
+        return { ok: gate.decision === 'approve' && Boolean(clicked), action: 'approve', ...gate, clicked, windowTitle, waitedMs };
+      }
+
+      if (returnTo || (flags['return-to-prev'] && prevChat)) {
+        try { await switchToChatTitle(backend, returnTo || prevChat); } catch {}
+      }
+      return { ok: true, action: 'approve', status: 'awaiting_confirmation', buttons: approval.buttons, windowTitle, waitedMs };
+    });
+
     out(res, asJson);
     if (!res.ok) process.exit(1);
     return;

@@ -30,13 +30,44 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+const BOOLEAN_FLAGS = new Set([
+  'json',
+  'wait',
+  'new-chat',
+  'return-to-prev',
+  'all',
+  'all-namespaces',
+  'sync',
+  'read',
+  'notify-approval',
+  'tg-confirm',
+  'notify-done',
+  'no-auto-retry',
+  'completed-only',
+  'help',
+  'h',
+]);
+
 function parseArgs(argv) {
   const flags = {};
   const positional = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
+    if (a === '--') {
+      positional.push(...argv.slice(i + 1));
+      break;
+    }
     if (a.startsWith('--')) {
       const key = a.slice(2);
+      const eqIdx = key.indexOf('=');
+      if (eqIdx !== -1) {
+        flags[key.slice(0, eqIdx)] = key.slice(eqIdx + 1);
+        continue;
+      }
+      if (BOOLEAN_FLAGS.has(key)) {
+        flags[key] = true;
+        continue;
+      }
       const next = argv[i + 1];
       if (!next || next.startsWith('--')) {
         flags[key] = true;
@@ -208,55 +239,101 @@ async function setModelInternal(backend, query) {
   };
 }
 
+function isStaleElementError(err) {
+  return /stale|element_not_found/i.test(String(err?.message || err || ''));
+}
+
 async function switchToChatTitle(backend, query, preferredIndex = null) {
-  const { nodes } = await getSnapshot(backend, 350);
-  const chats = extractSidebarChats(nodes);
-  let match = null;
-  if (query) {
-    const q = query.toLowerCase();
-    match =
-      chats.find((c) => c.title.toLowerCase() === q) ||
-      chats.find((c) => c.title.toLowerCase().includes(q)) ||
-      null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const { nodes } = await getSnapshot(backend, 350);
+    const chats = extractSidebarChats(nodes);
+    let match = null;
+    if (query) {
+      const q = query.toLowerCase();
+      match =
+        chats.find((c) => c.title.toLowerCase() === q) ||
+        chats.find((c) => c.title.toLowerCase().includes(q)) ||
+        null;
+    }
+    if (!match && preferredIndex != null) {
+      match = chats.find((c) => c.index === preferredIndex) || null;
+    }
+    if (!match) {
+      throw new Error(`No sidebar chat matched "${query}" (index: ${preferredIndex}).`);
+    }
+    if (!match.selected) {
+      try {
+        await backend.clickElement(match.index);
+        await sleep(550);
+      } catch (err) {
+        if (attempt === 0 && isStaleElementError(err)) {
+          await sleep(250);
+          continue;
+        }
+        throw err;
+      }
+    }
+    return match;
   }
-  if (!match && preferredIndex != null) {
-    match = chats.find((c) => c.index === preferredIndex) || null;
-  }
-  if (!match) {
-    throw new Error(`No sidebar chat matched "${query}" (index: ${preferredIndex}).`);
-  }
-  if (!match.selected) {
-    await backend.clickElement(match.index);
-    await sleep(550);
-  }
-  return match;
 }
 
 async function fillAndSubmitPrompt(backend, inputNode, prompt) {
+  let currentInput = inputNode;
   let filled = false;
-  if (inputNode.flags.some((f) => f.toLowerCase() === 'settable')) {
+  if (currentInput.flags.some((f) => f.toLowerCase() === 'settable')) {
     try {
-      await backend.setValue(inputNode.index, prompt);
+      await backend.setValue(currentInput.index, prompt);
       await sleep(200);
       filled = true;
-    } catch {}
+    } catch {
+      // Failed setValue can invalidate Orca's snapshot element indices; refresh before clicking.
+      await sleep(200);
+      const refreshed = await getSnapshot(backend, 350);
+      currentInput = findInputBox(refreshed.nodes) || currentInput;
+    }
   }
   if (!filled) {
-    await backend.clickElement(inputNode.index);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        await backend.clickElement(currentInput.index);
+        break;
+      } catch (err) {
+        if (attempt === 0 && isStaleElementError(err)) {
+          await sleep(250);
+          const refreshed = await getSnapshot(backend, 350);
+          const nextInput = findInputBox(refreshed.nodes);
+          if (!nextInput) throw err;
+          currentInput = nextInput;
+          continue;
+        }
+        throw err;
+      }
+    }
     await sleep(200);
     await backend.pasteText(prompt);
     await sleep(250);
   }
 
-  const afterFill = await getSnapshot(backend, 250);
-  const sendBtn = findSendButton(afterFill.nodes);
-  if (sendBtn) {
-    await backend.clickElement(sendBtn.index);
-  } else {
-    const freshInput = findInputBox(afterFill.nodes);
-    if (freshInput) await backend.clickElement(freshInput.index);
-    await sleep(100);
-    await backend.pressKey('Return');
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const afterFill = await getSnapshot(backend, 250);
+    const sendBtn = findSendButton(afterFill.nodes);
+    try {
+      if (sendBtn) {
+        await backend.clickElement(sendBtn.index);
+      } else {
+        const freshInput = findInputBox(afterFill.nodes);
+        if (freshInput) await backend.clickElement(freshInput.index);
+        await sleep(100);
+        await backend.pressKey('Return');
+      }
+      return;
+    } catch (err) {
+      if (attempt === 0 && isStaleElementError(err)) {
+        await sleep(250);
+        continue;
+      }
+      throw err;
+    }
   }
 }
 

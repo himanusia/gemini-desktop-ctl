@@ -366,7 +366,8 @@ export function cleanAssistantText(raw) {
   return text;
 }
 
-const CONTAINER_CHROME_RE = /^(chat turn navigation|popover|sidebar|toolbar|secondary actions:)/i;
+const CONTAINER_CHROME_RE = /^(chat turn navigation|popover|sidebar|toolbar|secondary actions:|gemini is ai and can make mistakes\.?|gemini can make mistakes)/i;
+const FOOTER_DISCLAIMER_RE = /^(gemini is ai and can make mistakes\.?|gemini can make mistakes[\s\S]*)$/i;
 
 export function extractConversationTurns(nodes) {
   const rawTurns = [];
@@ -376,10 +377,10 @@ export function extractConversationTurns(nodes) {
       if (text) rawTurns.push({ role: 'user', index: n.index, text });
     } else if (n.role === 'text' && n.label && n.label.length > 0) {
       const text = cleanAssistantText(n.label);
-      if (text) rawTurns.push({ role: 'assistant', index: n.index, text });
+      if (text && !FOOTER_DISCLAIMER_RE.test(text)) rawTurns.push({ role: 'assistant', index: n.index, text });
     } else if (n.role === 'container' && n.label && !CONTAINER_CHROME_RE.test(n.label)) {
       const text = cleanAssistantText(n.label);
-      if (text && text.length >= 20) {
+      if (text && text.length >= 20 && !FOOTER_DISCLAIMER_RE.test(text)) {
         rawTurns.push({ role: 'assistant', index: n.index, text });
       }
     }

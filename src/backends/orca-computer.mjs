@@ -175,6 +175,11 @@ function isStaleWindowError(err) {
   );
 }
 
+function isBackgroundUnavailableError(err) {
+  const msg = String(err?.message || '').toLowerCase();
+  return msg.includes('background_unavailable') || msg.includes('on another space');
+}
+
 export class OrcaComputerBackend {
   constructor({
     orcaBin = DEFAULT_ORCA_BIN,
@@ -183,6 +188,7 @@ export class OrcaComputerBackend {
     session = 'gemini-desktop-ctl',
     transport = DEFAULT_TRANSPORT,
     timeoutMs = DEFAULT_RPC_TIMEOUT_MS,
+    restoreWindow = process.env.GEMINI_CTL_RESTORE_WINDOW === '1',
   } = {}) {
     this.orcaBin = orcaBin;
     this.app = app;
@@ -190,6 +196,7 @@ export class OrcaComputerBackend {
     this.windowId = this.explicitWindowId;
     this.session = session;
     this.timeoutMs = timeoutMs;
+    this.restoreWindow = Boolean(restoreWindow);
     this.transport = transport === 'cli' ? 'cli' : (loadOrcaRuntime() ? 'rpc' : 'cli');
   }
 
@@ -347,25 +354,40 @@ export class OrcaComputerBackend {
     throw lastErr;
   }
 
-  async clickElement(elementIndex) {
-    return this._withWindowRecovery(async (forceRefresh) => {
-      if (this.transport === 'rpc') {
-        const target = await this._targetParams({ forceRefreshWindow: forceRefresh });
-        return this._callRpcWithRetry('computer.click', {
-          ...target,
-          noScreenshot: true,
-          treeDiff: true,
-          elementIndex: Number(elementIndex),
-        });
+  async _withCrossSpaceFallback(actionFn) {
+    try {
+      return await actionFn(false);
+    } catch (err) {
+      if (this.restoreWindow && isBackgroundUnavailableError(err)) {
+        return await actionFn(true);
       }
-      const args = [
-        ...(await this._targetCliArgs({ forceRefreshWindow: forceRefresh })),
-        '--no-screenshot',
-        '--element-index',
-        String(elementIndex),
-      ];
-      return this._runCli('click', args);
-    });
+      throw err;
+    }
+  }
+
+  async clickElement(elementIndex) {
+    return this._withCrossSpaceFallback((restoreWindow) =>
+      this._withWindowRecovery(async (forceRefresh) => {
+        if (this.transport === 'rpc') {
+          const target = await this._targetParams({ forceRefreshWindow: forceRefresh });
+          return this._callRpcWithRetry('computer.click', {
+            ...target,
+            noScreenshot: true,
+            treeDiff: true,
+            elementIndex: Number(elementIndex),
+            ...(restoreWindow ? { restoreWindow: true } : {}),
+          });
+        }
+        const args = [
+          ...(await this._targetCliArgs({ forceRefreshWindow: forceRefresh })),
+          '--no-screenshot',
+          '--element-index',
+          String(elementIndex),
+          ...(restoreWindow ? ['--restore-window'] : []),
+        ];
+        return this._runCli('click', args);
+      })
+    );
   }
 
   async setValue(elementIndex, text) {

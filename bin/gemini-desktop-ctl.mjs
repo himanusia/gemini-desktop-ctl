@@ -20,6 +20,7 @@ import {
   detectApprovalPrompt,
   detectSessionError,
   extractSidebarChats,
+  extractConversationTurns,
   extractFirstUserHeading,
   extractLastReply,
 } from '../src/tree-parser.mjs';
@@ -48,6 +49,8 @@ const BOOLEAN_FLAGS = new Set([
   'no-auto-retry',
   'completed-only',
   'yes',
+  'restore-window',
+  'with-history',
   'help',
   'h',
 ]);
@@ -120,6 +123,7 @@ function createBackend(flags) {
     windowId: flags['window-id'] ? Number(flags['window-id']) : null,
     transport: flags.transport || process.env.GEMINI_CTL_TRANSPORT || 'rpc',
     timeoutMs: flags['rpc-timeout'] ? Number(flags['rpc-timeout']) : undefined,
+    restoreWindow: Boolean(flags['restore-window'] || process.env.GEMINI_CTL_RESTORE_WINDOW === '1'),
   });
 }
 
@@ -275,7 +279,7 @@ async function ensureNewChatMode(backend, mode = 'task') {
 
 async function switchToChatTitle(backend, query, preferredIndex = null) {
   for (let attempt = 0; attempt < 2; attempt++) {
-    const { nodes } = await getSnapshot(backend, 350);
+    const { nodes } = await getSnapshot(backend, 120);
     const chats = extractSidebarChats(nodes);
     let match = null;
     if (query) {
@@ -726,30 +730,32 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
     const activeChat = chats.find((c) => c.selected) || null;
     const approval = detectApprovalPrompt(nodes);
     const modelBtn = findModelButton(nodes);
-    out(
-      {
-        ok: true,
-        backend: 'orca',
-        transport: backend.transport,
-        resolvedWindowId: backend.windowId,
-        window: {
-          id: snap.window?.id,
-          title: snap.window?.title,
-          width: snap.window?.width,
-          height: snap.window?.height,
-        },
-        activeChat,
-        currentModel: modelBtn?.currentModel || null,
-        generating: isGenerating(nodes),
-        approvalPending: approval.pending,
-        approvalButtons: approval.buttons,
-        sessionError: detectSessionError(nodes),
-        elementCount: snap.elementCount,
-        hasInputBox: Boolean(findInputBox(nodes)),
-        hasNewChatButton: Boolean(findNewChatButton(nodes)),
+    const payload = {
+      ok: true,
+      backend: 'orca',
+      transport: backend.transport,
+      resolvedWindowId: backend.windowId,
+      window: {
+        id: snap.window?.id,
+        title: snap.window?.title,
+        width: snap.window?.width,
+        height: snap.window?.height,
       },
-      asJson
-    );
+      activeChat,
+      currentModel: modelBtn?.currentModel || null,
+      generating: isGenerating(nodes),
+      approvalPending: approval.pending,
+      approvalButtons: approval.buttons,
+      sessionError: detectSessionError(nodes),
+      elementCount: snap.elementCount,
+      hasInputBox: Boolean(findInputBox(nodes)),
+      hasNewChatButton: Boolean(findNewChatButton(nodes)),
+    };
+    if (flags['with-history']) {
+      payload.chats = chats;
+      payload.turns = extractConversationTurns(nodes);
+    }
+    out(payload, asJson);
     return;
   }
 
@@ -900,7 +906,21 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
     if (!query) throw new Error('Usage: gemini-desktop-ctl switch-chat "<query>"');
     const result = await withUiLock(`switch-chat:${query}`, async ({ waitedMs }) => {
       const match = await switchToChatTitle(backend, query);
-      return { ok: true, switchedTo: match.title, elementIndex: match.index, waitedMs };
+      const outObj = { ok: true, switchedTo: match.title, elementIndex: match.index, waitedMs };
+      if (flags['with-history']) {
+        await sleep(300);
+        const { snap, nodes } = await getSnapshot(backend, 350);
+        const chats = extractSidebarChats(nodes);
+        const modelBtn = findModelButton(nodes);
+        outObj.windowTitle = snap.window?.title || '';
+        outObj.activeChat = chats.find((c) => c.selected) || { title: match.title, selected: true };
+        outObj.currentModel = modelBtn?.currentModel || null;
+        outObj.generating = isGenerating(nodes);
+        outObj.approvalPending = detectApprovalPrompt(nodes).pending;
+        outObj.chats = chats;
+        outObj.turns = extractConversationTurns(nodes);
+      }
+      return outObj;
     });
     out(result, asJson);
     return;

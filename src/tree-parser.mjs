@@ -137,16 +137,23 @@ export function extractModelOptions(nodes, prevNodes = []) {
   });
 }
 
-export function isGenerating(nodes) {
-  return nodes.some(
-    (n) => n.role === 'button' && /^stop response$/i.test(n.label.split(',')[0].trim())
-  );
+export function findStopButton(nodes) {
+  const btn =
+    nodes.find(
+      (n) => n.role === 'button' && /^stop response$/i.test(n.label.split(',')[0].trim())
+    ) || null;
+  return btn ? { index: btn.index, label: btn.label } : null;
 }
 
+export function isGenerating(nodes) {
+  return Boolean(findStopButton(nodes));
+}
 
-const SESSION_ERROR_TEXT_RE = /(couldn[’']t continue this session|session ended unexpectedly|something went wrong|restart the conversation from an earlier message)/i;
+const SESSION_ERROR_TEXT_RE = /(couldn[’']t continue this session|session ended unexpectedly|something went wrong|restart the conversation from an earlier message|rate limit|quota exceeded)/i;
 const RETRY_BUTTON_RE = /^(try again|retry)$/i;
 const GO_BACK_BUTTON_RE = /^go back$/i;
+const DENY_BUTTON_RE = /^(deny|reject|decline|cancel|don['’]t allow|do not allow|dismiss|tolak|batal|jangan izinkan)$/i;
+const CHROME_BUTTON_RE = /^(new chat|chat|task|send|send message|submit|stop response|try again|retry|go back|all|filter chats|more actions|share conversation|overview panel|remove from toolbar|copy|good response|bad response|regenerate|edit|close|back|next|previous|settings|preferences|help|attach|upload|add files|microphone|voice|choose model)/i;
 
 export function detectSessionError(nodes) {
   const retryBtn = nodes.find(
@@ -170,15 +177,136 @@ export function detectSessionError(nodes) {
   };
 }
 
+function getSidebarIndexRange(nodes) {
+  const sidebarIdx = nodes.findIndex((n) => n.role === 'list' && /sidebar/i.test(n.label));
+  if (sidebarIdx === -1) return { start: -1, end: -1 };
+  const sidebarDepth = nodes[sidebarIdx].depth;
+  let end = nodes.length - 1;
+  for (let i = sidebarIdx + 1; i < nodes.length; i++) {
+    if (nodes[i].depth <= sidebarDepth) {
+      end = i - 1;
+      break;
+    }
+  }
+  return { start: sidebarIdx, end };
+}
+
 export function detectApprovalPrompt(nodes) {
-  const matches = nodes.filter((n) => {
-    if (n.role !== 'button') return false;
+  const sidebar = getSidebarIndexRange(nodes);
+  const inSidebar = (pos) => sidebar.start !== -1 && pos >= sidebar.start && pos <= sidebar.end;
+
+  const matches = [];
+  const denyMatches = [];
+  let firstMatchPos = -1;
+
+  for (let i = 0; i < nodes.length; i++) {
+    if (inSidebar(i)) continue;
+    const n = nodes[i];
+    if (n.role !== 'button') continue;
     const primary = n.label.split(',')[0].trim();
-    return APPROVAL_BUTTON_RE.test(primary);
-  });
+    if (APPROVAL_BUTTON_RE.test(primary)) {
+      if (firstMatchPos === -1) firstMatchPos = i;
+      matches.push(n);
+    } else if (DENY_BUTTON_RE.test(primary)) {
+      denyMatches.push(n);
+    }
+  }
+
+  let context = '';
+  if (firstMatchPos !== -1) {
+    const snippets = [];
+    for (let i = Math.max(0, firstMatchPos - 10); i < firstMatchPos; i++) {
+      if (inSidebar(i)) continue;
+      const n = nodes[i];
+      if ((n.role === 'text' || n.role === 'static text' || n.role === 'heading') && n.label) {
+        const cleaned = n.label.replace(/,\s*Secondary Actions:.*$/i, '').trim();
+        if (cleaned.length >= 4 && !snippets.includes(cleaned)) {
+          snippets.push(cleaned);
+        }
+      }
+    }
+    context = snippets.slice(-3).join(' — ').slice(0, 240);
+  }
+
+  // Only include denyButtons that are near the approval buttons (within 8 nodes)
+  const nearDeny = firstMatchPos === -1
+    ? []
+    : denyMatches.filter((d) => {
+        const pos = nodes.indexOf(d);
+        return Math.abs(pos - firstMatchPos) <= 8;
+      });
+
   return {
     pending: matches.length > 0,
-    buttons: matches.map((m) => ({ index: m.index, label: m.label })),
+    context,
+    buttons: matches.map((m) => ({ index: m.index, label: m.label.split(',')[0].trim(), rawLabel: m.label })),
+    denyButtons: nearDeny.map((m) => ({ index: m.index, label: m.label.split(',')[0].trim(), rawLabel: m.label })),
+  };
+}
+
+export function detectInteractiveQuestion(nodes) {
+  const sidebar = getSidebarIndexRange(nodes);
+  const inSidebar = (pos) => sidebar.start !== -1 && pos >= sidebar.start && pos <= sidebar.end;
+
+  // Look for radio buttons or check boxes outside sidebar/toolbar (strongest signal of ask_question card)
+  const choiceNodes = [];
+  let firstChoicePos = -1;
+  let multiSelect = false;
+
+  for (let i = 0; i < nodes.length; i++) {
+    if (inSidebar(i)) continue;
+    const n = nodes[i];
+    if (n.role === 'radio button' || n.role === 'check box') {
+      const lbl = n.label.split(',')[0].trim();
+      if (!lbl || CHROME_BUTTON_RE.test(lbl)) continue;
+      if (firstChoicePos === -1) firstChoicePos = i;
+      if (n.role === 'check box') multiSelect = true;
+      choiceNodes.push({
+        index: n.index,
+        label: lbl,
+        selected: n.flags.some((f) => /^(selected|checked)$/i.test(f)),
+      });
+    }
+  }
+
+  if (choiceNodes.length < 2) {
+    return { pending: false, question: null, multiSelect: false, options: [], submitButton: null };
+  }
+
+  // Extract question prompt right above the choices
+  let question = null;
+  for (let i = firstChoicePos - 1; i >= Math.max(0, firstChoicePos - 8); i--) {
+    if (inSidebar(i)) continue;
+    const n = nodes[i];
+    if ((n.role === 'text' || n.role === 'static text' || n.role === 'heading') && n.label) {
+      const cleaned = n.label.replace(/,\s*Secondary Actions:.*$/i, '').trim();
+      if (cleaned.length >= 6) {
+        question = cleaned.slice(0, 220);
+        break;
+      }
+    }
+  }
+
+  // Look for a Submit / Continue / Confirm button near the end of the choices
+  let submitButton = null;
+  const lastChoiceIdx = choiceNodes[choiceNodes.length - 1].index;
+  for (let i = firstChoicePos; i < Math.min(nodes.length, firstChoicePos + choiceNodes.length + 8); i++) {
+    const n = nodes[i];
+    if (n.role === 'button' && n.index > lastChoiceIdx) {
+      const primary = n.label.split(',')[0].trim();
+      if (/^(submit|continue|confirm|next|done|kirim|lanjut)$/i.test(primary)) {
+        submitButton = { index: n.index, label: primary };
+        break;
+      }
+    }
+  }
+
+  return {
+    pending: true,
+    question: question || 'Gemini is asking a question:',
+    multiSelect,
+    options: choiceNodes.slice(0, 8),
+    submitButton,
   };
 }
 
@@ -241,19 +369,33 @@ export function cleanAssistantText(raw) {
 const CONTAINER_CHROME_RE = /^(chat turn navigation|popover|sidebar|toolbar|secondary actions:)/i;
 
 export function extractConversationTurns(nodes) {
-  const turns = [];
+  const rawTurns = [];
   for (const n of nodes) {
     if (n.role === 'heading' && n.label) {
-      turns.push({ role: 'user', index: n.index, text: n.label.replace(/\ufffc+/g, '').trim() });
+      const text = n.label.replace(/\ufffc+/g, '').trim();
+      if (text) rawTurns.push({ role: 'user', index: n.index, text });
     } else if (n.role === 'text' && n.label && n.label.length > 0) {
       const text = cleanAssistantText(n.label);
-      if (text) turns.push({ role: 'assistant', index: n.index, text });
+      if (text) rawTurns.push({ role: 'assistant', index: n.index, text });
     } else if (n.role === 'container' && n.label && !CONTAINER_CHROME_RE.test(n.label)) {
       const text = cleanAssistantText(n.label);
       if (text && text.length >= 20) {
-        turns.push({ role: 'assistant', index: n.index, text });
+        rawTurns.push({ role: 'assistant', index: n.index, text });
       }
     }
+  }
+  // Deduplicate adjacent overlapping assistant nodes (e.g. container + child text)
+  const turns = [];
+  for (const t of rawTurns) {
+    const prev = turns[turns.length - 1];
+    if (prev && prev.role === t.role) {
+      if (prev.text === t.text || prev.text.includes(t.text)) continue;
+      if (t.text.includes(prev.text)) {
+        turns[turns.length - 1] = t;
+        continue;
+      }
+    }
+    turns.push(t);
   }
   return turns;
 }

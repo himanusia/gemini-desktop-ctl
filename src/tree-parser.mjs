@@ -15,6 +15,7 @@ const ROLE_PREFIXES = [
   'check box',
   'combo box',
   'pop up button',
+  'text field',
   'toolbar',
   'container',
   'splitter',
@@ -109,7 +110,7 @@ export function findModelButton(nodes) {
 
 export function extractModelOptions(nodes, prevNodes = []) {
   const isToolbarNoise = (label) =>
-    /remove from toolbar|more actions|overview panel|share conversation|copy table|copy response|good response|bad response|view backups|thinking it through|^open$|^completed$/i.test(
+    /remove from toolbar|more actions|overview panel|share conversation|copy table|copy response|good response|bad response|view backups|thinking it through|thinking level|^open$|^completed$/i.test(
       label
     );
   const popoverIdx = nodes.findIndex((n) => /popover/i.test(n.label));
@@ -255,7 +256,77 @@ export function detectInteractiveQuestion(nodes) {
   const sidebar = getSidebarIndexRange(nodes);
   const inSidebar = (pos) => sidebar.start !== -1 && pos >= sidebar.start && pos <= sidebar.end;
 
-  // Look for radio buttons or check boxes outside sidebar/toolbar (strongest signal of ask_question card)
+  // 1) Primary pattern observed in Gemini Desktop macOS AX tree:
+  // container "Clarifying questions. Select an option or type an answer."
+  //   heading "<Question>, <Opt1>, <Opt2>, ..."
+  //   button "Close, Secondary Actions: Close"
+  //   scroll area
+  //     button "1, Coffee, Value: Not selected"
+  //   text field (settable) Add something else
+  //   button "Submit"
+  const cardIdx = nodes.findIndex(
+    (n, i) => !inSidebar(i) && n.role === 'container' && /clarifying questions/i.test(n.label)
+  );
+  if (cardIdx !== -1) {
+    const cardDepth = nodes[cardIdx].depth;
+    let question = null;
+    const options = [];
+    let submitButton = null;
+    let freeTextField = null;
+    let closeButton = null;
+
+    for (let i = cardIdx + 1; i < nodes.length; i++) {
+      const n = nodes[i];
+      if (n.depth <= cardDepth) break;
+      if (n.role === 'heading' && n.label && !question) {
+        question = n.label.replace(/,\s*Secondary Actions:.*$/i, '').trim().slice(0, 220);
+        continue;
+      }
+      if (n.role === 'text field' && /add something else|other|type an answer/i.test(n.label)) {
+        freeTextField = { index: n.index, label: n.label };
+        continue;
+      }
+      if (n.role === 'button') {
+        const primary = n.label.split(',')[0].trim();
+        if (/^close$/i.test(primary)) {
+          closeButton = { index: n.index, label: primary };
+          continue;
+        }
+        if (/^(submit|continue|confirm|next|done|kirim|lanjut)$/i.test(primary)) {
+          submitButton = { index: n.index, label: primary };
+          continue;
+        }
+        const optMatch = n.label.match(/^\d+,\s*(.+?)(?:,\s*Value:\s*(Selected|Not selected|Checked|Unchecked))?(?:,\s*Secondary Actions:.*)?$/i);
+        if (optMatch) {
+          options.push({
+            index: n.index,
+            label: optMatch[1].trim(),
+            selected: optMatch[2] ? /^(selected|checked)$/i.test(optMatch[2]) : n.flags.some((f) => /^(selected|checked)$/i.test(f)),
+          });
+        } else if (!CHROME_BUTTON_RE.test(primary) && primary) {
+          options.push({
+            index: n.index,
+            label: primary,
+            selected: /,\s*Value:\s*(Selected|Checked)\b/i.test(n.label) || n.flags.some((f) => /^(selected|checked)$/i.test(f)),
+          });
+        }
+      }
+    }
+
+    if (options.length >= 2) {
+      return {
+        pending: true,
+        question: question || 'Gemini is asking a question:',
+        multiSelect: false,
+        options: options.slice(0, 8),
+        submitButton,
+        freeTextField,
+        closeButton,
+      };
+    }
+  }
+
+  // 2) Fallback: radio buttons or check boxes outside sidebar/toolbar
   const choiceNodes = [];
   let firstChoicePos = -1;
   let multiSelect = false;
@@ -280,7 +351,6 @@ export function detectInteractiveQuestion(nodes) {
     return { pending: false, question: null, multiSelect: false, options: [], submitButton: null };
   }
 
-  // Extract question prompt right above the choices
   let question = null;
   for (let i = firstChoicePos - 1; i >= Math.max(0, firstChoicePos - 8); i--) {
     if (inSidebar(i)) continue;
@@ -294,7 +364,6 @@ export function detectInteractiveQuestion(nodes) {
     }
   }
 
-  // Look for a Submit / Continue / Confirm button near the end of the choices
   let submitButton = null;
   const lastChoiceIdx = choiceNodes[choiceNodes.length - 1].index;
   for (let i = firstChoicePos; i < Math.min(nodes.length, firstChoicePos + choiceNodes.length + 8); i++) {

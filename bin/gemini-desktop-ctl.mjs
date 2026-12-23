@@ -194,14 +194,14 @@ async function openModelPopoverWithRetry(backend) {
       continue;
     }
     await backend.clickElement(modelBtn.index);
-    await sleep(450);
+    await sleep(700);
     const after = await getSnapshot(backend, 400);
     const options = extractModelOptions(after.nodes, before.nodes);
     if (options.length > 0) {
       return { modelBtn, options };
     }
     try { await backend.pressKey('Escape'); } catch {}
-    await sleep(300);
+    await sleep(400);
   }
   return { modelBtn: findModelButton((await getSnapshot(backend, 400)).nodes), options: [] };
 }
@@ -236,7 +236,7 @@ async function setModelInternal(backend, query) {
   }
 
   await backend.clickElement(match.index);
-  await sleep(450);
+  await sleep(600);
   const verify = await getSnapshot(backend, 350);
   const afterBtn = findModelButton(verify.nodes);
   return {

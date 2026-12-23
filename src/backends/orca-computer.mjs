@@ -355,14 +355,10 @@ export class OrcaComputerBackend {
   }
 
   async _withCrossSpaceFallback(actionFn) {
-    try {
-      return await actionFn(false);
-    } catch (err) {
-      if (this.restoreWindow && isBackgroundUnavailableError(err)) {
-        return await actionFn(true);
-      }
-      throw err;
+    if (this.restoreWindow) {
+      return await actionFn(true);
     }
+    return await actionFn(false);
   }
 
   async clickElement(elementIndex) {
@@ -373,7 +369,7 @@ export class OrcaComputerBackend {
           return this._callRpcWithRetry('computer.click', {
             ...target,
             noScreenshot: true,
-            treeDiff: true,
+            treeDiff: false,
             elementIndex: Number(elementIndex),
             ...(restoreWindow ? { restoreWindow: true } : {}),
           });
@@ -397,7 +393,7 @@ export class OrcaComputerBackend {
         return this._callRpcWithRetry('computer.setValue', {
           ...target,
           noScreenshot: true,
-          treeDiff: true,
+          treeDiff: false,
           elementIndex: Number(elementIndex),
           value: String(text),
         });
@@ -420,7 +416,7 @@ export class OrcaComputerBackend {
         return this._callRpcWithRetry('computer.pasteText', {
           ...target,
           noScreenshot: true,
-          treeDiff: true,
+          treeDiff: false,
           text: String(text),
         });
       }
@@ -440,7 +436,7 @@ export class OrcaComputerBackend {
         return this._callRpcWithRetry('computer.pressKey', {
           ...target,
           noScreenshot: true,
-          treeDiff: true,
+          treeDiff: false,
           key: String(key),
         });
       }
@@ -461,7 +457,7 @@ export class OrcaComputerBackend {
         return this._callRpcWithRetry('computer.hotkey', {
           ...target,
           noScreenshot: true,
-          treeDiff: true,
+          treeDiff: false,
           key: String(keyCombo),
         });
       }

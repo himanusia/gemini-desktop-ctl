@@ -20,7 +20,7 @@ function isPidAlive(pid) {
   }
 }
 
-export async function withUiLock(label, fn, { lockPath = DEFAULT_LOCK_PATH, timeoutMs = 60000, staleMs = 45000 } = {}) {
+export async function withUiLock(label, fn, { lockPath = DEFAULT_LOCK_PATH, timeoutMs = 90000, staleMs = 90000 } = {}) {
   fs.mkdirSync(path.dirname(lockPath), { recursive: true });
   const deadline = Date.now() + timeoutMs;
   let acquired = false;

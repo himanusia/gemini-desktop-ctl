@@ -1,8 +1,13 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { OrcaComputerBackend } from '../src/backends/orca-computer.mjs';
+import {
+  OrcaComputerBackend,
+  pickMainGeminiWindow,
+  resolveOrcaRuntimePath,
+} from '../src/backends/orca-computer.mjs';
 import {
   parseTree,
   findNewChatButton,
@@ -78,11 +83,13 @@ function createBackend(flags) {
   }
   return new OrcaComputerBackend({
     windowId: flags['window-id'] ? Number(flags['window-id']) : null,
+    transport: flags.transport || process.env.GEMINI_CTL_TRANSPORT || 'rpc',
+    timeoutMs: flags['rpc-timeout'] ? Number(flags['rpc-timeout']) : undefined,
   });
 }
 
-function getSnapshot(backend, maxElements = 350) {
-  const res = backend.getAppState({ maxElements });
+async function getSnapshot(backend, maxElements = 350) {
+  const res = await backend.getAppState({ maxElements });
   const snap = res.snapshot;
   const nodes = parseTree(snap.treeText || '');
   return { snap, nodes };
@@ -98,31 +105,72 @@ function out(data, asJson) {
   }
 }
 
+function inspectGeminiProcess() {
+  try {
+    const raw = execFileSync('ps', ['-eo', 'pid,pcpu,pmem,etime,comm'], { encoding: 'utf8', timeout: 5000 });
+    const lines = raw.split('\n');
+    for (const line of lines) {
+      if (line.includes('/Applications/Gemini.app/Contents/MacOS/Gemini')) {
+        const parts = line.trim().split(/\s+/);
+        const pid = Number(parts[0]);
+        const cpuPct = Number(parts[1]);
+        const memPct = Number(parts[2]);
+        const elapsed = parts[3];
+        return { running: true, pid, cpuPct, memPct, elapsed, highCpuWarning: cpuPct >= 80 };
+      }
+    }
+    return { running: false };
+  } catch (err) {
+    return { running: null, error: err.message };
+  }
+}
+
+function inspectLockFile() {
+  const lockPath =
+    process.env.GEMINI_CTL_LOCK ||
+    path.join(os.homedir(), '.config', 'gemini-desktop-ctl', 'ui.lock');
+  if (!fs.existsSync(lockPath)) return { present: false, path: lockPath };
+  try {
+    const info = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+    const ageMs = Date.now() - Date.parse(info.acquiredAt || 0);
+    let pidAlive = false;
+    try {
+      process.kill(info.pid, 0);
+      pidAlive = true;
+    } catch (e) {
+      pidAlive = e.code === 'EPERM';
+    }
+    return { present: true, path: lockPath, ...info, ageMs, pidAlive };
+  } catch (err) {
+    return { present: true, path: lockPath, parseError: err.message };
+  }
+}
+
 async function openModelPopoverWithRetry(backend) {
   for (let attempt = 0; attempt < 3; attempt++) {
-    const before = getSnapshot(backend, 400);
+    const before = await getSnapshot(backend, 400);
     const modelBtn = findModelButton(before.nodes);
     if (!modelBtn) {
       await sleep(400);
       continue;
     }
-    backend.clickElement(modelBtn.index);
+    await backend.clickElement(modelBtn.index);
     await sleep(450);
-    const after = getSnapshot(backend, 400);
+    const after = await getSnapshot(backend, 400);
     const options = extractModelOptions(after.nodes, before.nodes);
     if (options.length > 0) {
       return { modelBtn, options };
     }
-    try { backend.pressKey('Escape'); } catch {}
+    try { await backend.pressKey('Escape'); } catch {}
     await sleep(300);
   }
-  return { modelBtn: findModelButton(getSnapshot(backend, 400).nodes), options: [] };
+  return { modelBtn: findModelButton((await getSnapshot(backend, 400)).nodes), options: [] };
 }
 
 async function listModelsInternal(backend) {
   const { modelBtn, options } = await openModelPopoverWithRetry(backend);
   if (!modelBtn) throw new Error('Could not find "Choose model" button in Gemini Desktop.');
-  try { backend.pressKey('Escape'); } catch {}
+  try { await backend.pressKey('Escape'); } catch {}
   await sleep(200);
   return { currentModel: modelBtn.currentModel, models: options };
 }
@@ -130,7 +178,7 @@ async function listModelsInternal(backend) {
 async function setModelInternal(backend, query) {
   const q = String(query || '').trim().toLowerCase();
   if (!q) throw new Error('Model name is required.');
-  const initialBtn = findModelButton(getSnapshot(backend, 400).nodes);
+  const initialBtn = findModelButton((await getSnapshot(backend, 400)).nodes);
   if (!initialBtn) throw new Error('Could not find "Choose model" button in Gemini Desktop.');
   if (initialBtn.currentModel.toLowerCase() === q) {
     return { changed: false, previousModel: initialBtn.currentModel, currentModel: initialBtn.currentModel };
@@ -143,14 +191,14 @@ async function setModelInternal(backend, query) {
     null;
 
   if (!match) {
-    try { backend.pressKey('Escape'); } catch {}
+    try { await backend.pressKey('Escape'); } catch {}
     const avail = options.map((o) => o.name).join(', ') || '(none detected)';
     throw new Error(`No model matched "${query}". Available: ${avail}`);
   }
 
-  backend.clickElement(match.index);
+  await backend.clickElement(match.index);
   await sleep(450);
-  const verify = getSnapshot(backend, 350);
+  const verify = await getSnapshot(backend, 350);
   const afterBtn = findModelButton(verify.nodes);
   return {
     changed: (modelBtn?.currentModel || initialBtn.currentModel) !== (afterBtn?.currentModel || match.name),
@@ -161,7 +209,7 @@ async function setModelInternal(backend, query) {
 }
 
 async function switchToChatTitle(backend, query, preferredIndex = null) {
-  const { nodes } = getSnapshot(backend, 350);
+  const { nodes } = await getSnapshot(backend, 350);
   const chats = extractSidebarChats(nodes);
   let match = null;
   if (query) {
@@ -178,7 +226,7 @@ async function switchToChatTitle(backend, query, preferredIndex = null) {
     throw new Error(`No sidebar chat matched "${query}" (index: ${preferredIndex}).`);
   }
   if (!match.selected) {
-    backend.clickElement(match.index);
+    await backend.clickElement(match.index);
     await sleep(550);
   }
   return match;
@@ -188,27 +236,27 @@ async function fillAndSubmitPrompt(backend, inputNode, prompt) {
   let filled = false;
   if (inputNode.flags.some((f) => f.toLowerCase() === 'settable')) {
     try {
-      backend.setValue(inputNode.index, prompt);
+      await backend.setValue(inputNode.index, prompt);
       await sleep(200);
       filled = true;
     } catch {}
   }
   if (!filled) {
-    backend.clickElement(inputNode.index);
+    await backend.clickElement(inputNode.index);
     await sleep(200);
-    backend.pasteText(prompt);
+    await backend.pasteText(prompt);
     await sleep(250);
   }
 
-  const afterFill = getSnapshot(backend, 250);
+  const afterFill = await getSnapshot(backend, 250);
   const sendBtn = findSendButton(afterFill.nodes);
   if (sendBtn) {
-    backend.clickElement(sendBtn.index);
+    await backend.clickElement(sendBtn.index);
   } else {
     const freshInput = findInputBox(afterFill.nodes);
-    if (freshInput) backend.clickElement(freshInput.index);
+    if (freshInput) await backend.clickElement(freshInput.index);
     await sleep(100);
-    backend.pressKey('Return');
+    await backend.pressKey('Return');
   }
 }
 
@@ -225,7 +273,6 @@ function syncRegistryWithSidebar(chats, { namespace = 'default', allNamespaces =
   const targetAgents = reg.agents.filter((a) => allNamespaces || (a.namespace || 'default') === namespace);
   const allAgents = reg.agents;
 
-  // Pass 1: Match across ALL agents by exact chatTitle or initialTitle so we know which sidebar items are owned
   for (const agent of allAgents) {
     const key = `${agent.namespace || 'default'}/${agent.id}`;
     let match = null;
@@ -248,7 +295,6 @@ function syncRegistryWithSidebar(chats, { namespace = 'default', allNamespaces =
     }
   }
 
-  // Pass 2: Match remaining target agents by sidebarIndex ONLY if unclaimed and not a pre-existing chat
   for (const agent of targetAgents) {
     const key = `${agent.namespace || 'default'}/${agent.id}`;
     if (matchedAgentKeys.has(key)) continue;
@@ -271,7 +317,6 @@ function syncRegistryWithSidebar(chats, { namespace = 'default', allNamespaces =
     }
   }
 
-  // Pass 3: Unmatched agents (e.g. Gemini Desktop auto-renamed chat AND sidebarIndex shifted)
   const unmatched = targetAgents.filter((a) => !matchedAgentKeys.has(`${a.namespace || 'default'}/${a.id}`));
   if (unmatched.length === 1) {
     const agent = unmatched[0];
@@ -306,12 +351,8 @@ function syncRegistryWithSidebar(chats, { namespace = 'default', allNamespaces =
   };
 }
 
-/**
- * Self-heals agents whose title was auto-renamed AND sidebarIndex shifted concurrently
- * by inspecting unowned top sidebar chats and matching the first user heading to promptPreview.
- */
 async function healMissingAgents(backend, { namespace = 'default', allNamespaces = false } = {}) {
-  const { nodes } = getSnapshot(backend, 350);
+  const { nodes } = await getSnapshot(backend, 350);
   const chats = extractSidebarChats(nodes);
   const syncRes = syncRegistryWithSidebar(chats, { namespace, allNamespaces });
   if (syncRes.missingAgents.length === 0) return syncRes.agents;
@@ -321,22 +362,20 @@ async function healMissingAgents(backend, { namespace = 'default', allNamespaces
   const missingKeys = new Set(syncRes.missingAgents.map((a) => `${a.namespace || 'default'}/${a.id}`));
   const targets = reg.agents.filter((a) => missingKeys.has(`${a.namespace || 'default'}/${a.id}`));
 
-  // Build candidate pool: unclaimed chats not in ALL targets' preExistingTitles (top 10)
   const candidates = chats
     .slice(0, 12)
     .filter((c) => !syncRes.claimedIndices.has(c.index));
 
   for (const cand of candidates) {
     if (targets.every((t) => t._healed)) break;
-    // Skip if every remaining target already knew this chat existed before spawning
     const remaining = targets.filter((t) => !t._healed);
     if (remaining.every((t) => (t.preExistingTitles || []).some((p) => p.toLowerCase() === cand.title.toLowerCase()))) {
       continue;
     }
     try {
-      backend.clickElement(cand.index);
+      await backend.clickElement(cand.index);
       await sleep(500);
-      const snap = getSnapshot(backend, 350);
+      const snap = await getSnapshot(backend, 350);
       const userHeading = normalizeForMatch(extractFirstUserHeading(snap.nodes));
       if (!userHeading) continue;
       for (const t of remaining) {
@@ -368,14 +407,15 @@ async function handleApprovalGate(backend, snap, approval, { notify = false, tgC
     const res = await requestTelegramConfirmation({
       windowTitle: snap.window?.title || 'Gemini',
       buttons: approval.buttons,
+      topic,
     });
     if (res.decision === 'approve' && approval.buttons[0]) {
       return withUiLock('tg-confirm-click', async () => {
-        const fresh = getSnapshot(backend, 300);
+        const fresh = await getSnapshot(backend, 300);
         const freshApproval = detectApprovalPrompt(fresh.nodes);
         const target = freshApproval.buttons[0];
         if (target) {
-          backend.clickElement(target.index);
+          await backend.clickElement(target.index);
           await sleep(500);
           return { resolved: true, decision: 'approve', reqId: res.reqId };
         }
@@ -397,7 +437,7 @@ async function waitUntilDone(
   let retries = 0;
 
   while (Date.now() < deadline) {
-    const { snap, nodes } = getSnapshot(backend, 350);
+    const { snap, nodes } = await getSnapshot(backend, 350);
 
     const approval = detectApprovalPrompt(nodes);
     if (approval.pending) {
@@ -417,10 +457,10 @@ async function waitUntilDone(
       if (retries < maxRetries && sessionErr.retryButton) {
         retries += 1;
         await withUiLock(`auto-retry:${retries}`, async () => {
-          const fresh = getSnapshot(backend, 350);
+          const fresh = await getSnapshot(backend, 350);
           const freshErr = detectSessionError(fresh.nodes);
           if (freshErr.retryButton) {
-            backend.clickElement(freshErr.retryButton.index);
+            await backend.clickElement(freshErr.retryButton.index);
           }
         });
         sawGenerating = false;
@@ -474,8 +514,9 @@ async function main() {
   if (command === 'help' || command === '-h' || command === '--help' || flags.help || flags.h) {
     console.log(`gemini-desktop-ctl — Concurrency-Safe High-Level CLI & Multi-Agent Tracker for Gemini Desktop
 
-Single-Chat & Model Commands:
-  gemini-desktop-ctl status [--json]
+Diagnostics & Single-Chat Commands:
+  gemini-desktop-ctl doctor [--json]
+  gemini-desktop-ctl status [--window-id <id>] [--transport rpc|cli] [--rpc-timeout <ms>] [--json]
   gemini-desktop-ctl list-models [--json]
   gemini-desktop-ctl set-model <helium|neon|carbon|...> [--json]
   gemini-desktop-ctl list-chats [--json]
@@ -498,8 +539,82 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
 
   const backend = createBackend(flags);
 
+  if (command === 'doctor') {
+    const warnings = [];
+    const geminiProc = inspectGeminiProcess();
+    if (!geminiProc.running) warnings.push('Gemini.app is not running.');
+    if (geminiProc.highCpuWarning) {
+      warnings.push(`Gemini.app CPU is very high (${geminiProc.cpuPct}%) — restart Gemini Desktop (Cmd+Q) if AX calls time out.`);
+    }
+    const lock = inspectLockFile();
+    if (lock.present && !lock.pidAlive) {
+      warnings.push(`Stale ui.lock detected (dead PID ${lock.pid}); next command will auto-clean it.`);
+    }
+
+    const t0 = Date.now();
+    let orcaStatus = null;
+    let orcaErr = null;
+    try {
+      orcaStatus = await backend.runtimeStatus();
+    } catch (e) {
+      orcaErr = e.message;
+      warnings.push(`Orca runtime check failed: ${e.message}`);
+    }
+    const orcaLatencyMs = Date.now() - t0;
+
+    let windows = [];
+    let selectedWindow = null;
+    let windowErr = null;
+    try {
+      const wRes = await backend.listWindows();
+      windows = wRes?.windows || [];
+      selectedWindow = pickMainGeminiWindow(windows);
+      if (windows.length > 1) {
+        warnings.push(`Multiple Gemini windows open (${windows.length}); auto-selecting main window #${selectedWindow?.id} (${selectedWindow?.width}x${selectedWindow?.height}).`);
+      }
+    } catch (e) {
+      windowErr = e.message;
+      warnings.push(`listWindows failed: ${e.message}`);
+    }
+
+    let probe = null;
+    const t1 = Date.now();
+    try {
+      const { snap, nodes } = await getSnapshot(backend, 250);
+      probe = {
+        ok: true,
+        latencyMs: Date.now() - t1,
+        windowId: snap.window?.id,
+        windowTitle: snap.window?.title,
+        elementCount: snap.elementCount,
+        hasInputBox: Boolean(findInputBox(nodes)),
+        hasNewChatButton: Boolean(findNewChatButton(nodes)),
+        sidebarChatCount: extractSidebarChats(nodes).length,
+      };
+    } catch (e) {
+      probe = { ok: false, latencyMs: Date.now() - t1, error: e.message };
+      warnings.push(`getAppState probe failed: ${e.message}`);
+    }
+
+    const report = {
+      ok: Boolean(!orcaErr && !windowErr && probe?.ok && !geminiProc.highCpuWarning),
+      transport: backend.transport,
+      orcaRuntimePath: resolveOrcaRuntimePath(),
+      orca: orcaErr ? { ok: false, error: orcaErr } : { ok: true, latencyMs: orcaLatencyMs, appVersion: orcaStatus?.appVersion },
+      geminiProcess: geminiProc,
+      uiLock: lock,
+      windows: windows.map((w) => ({ id: w.id, title: w.title, width: w.width, height: w.height, isMinimized: w.isMinimized })),
+      selectedMainWindowId: selectedWindow?.id ?? null,
+      probe,
+      warnings,
+    };
+    out(report, asJson);
+    if (!report.ok) process.exit(1);
+    return;
+  }
+
   if (command === 'status') {
-    const { snap, nodes } = getSnapshot(backend, 350);
+    const { snap, nodes } = await getSnapshot(backend, 350);
     const chats = extractSidebarChats(nodes);
     const activeChat = chats.find((c) => c.selected) || null;
     const approval = detectApprovalPrompt(nodes);
@@ -508,6 +623,8 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
       {
         ok: true,
         backend: 'orca',
+        transport: backend.transport,
+        resolvedWindowId: backend.windowId,
         window: {
           id: snap.window?.id,
           title: snap.window?.title,
@@ -531,12 +648,12 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
 
   if (command === 'retry') {
     const res = await withUiLock('retry', async ({ waitedMs }) => {
-      const { snap, nodes } = getSnapshot(backend, 350);
+      const { snap, nodes } = await getSnapshot(backend, 350);
       const err = detectSessionError(nodes);
       if (!err.retryButton) {
         return { ok: false, action: 'retry', error: 'No "Try again" button detected.', sessionError: err, windowTitle: snap.window?.title || '', waitedMs };
       }
-      backend.clickElement(err.retryButton.index);
+      await backend.clickElement(err.retryButton.index);
       await sleep(600);
       return { ok: true, action: 'retry', clickedElement: err.retryButton.index, windowTitle: snap.window?.title || '', waitedMs };
     });
@@ -573,7 +690,7 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
   }
 
   if (command === 'list-chats') {
-    const { nodes } = getSnapshot(backend, 350);
+    const { nodes } = await getSnapshot(backend, 350);
     const chats = extractSidebarChats(nodes);
     if (asJson) {
       out({ ok: true, count: chats.length, chats }, true);
@@ -600,10 +717,10 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
 
   if (command === 'new-chat') {
     const result = await withUiLock('new-chat', async ({ waitedMs }) => {
-      const { nodes } = getSnapshot(backend, 350);
+      const { nodes } = await getSnapshot(backend, 350);
       const btn = findNewChatButton(nodes);
       if (!btn) throw new Error('Could not find "New chat" button in Gemini Desktop.');
-      backend.clickElement(btn.index);
+      await backend.clickElement(btn.index);
       await sleep(500);
       return { ok: true, action: 'new-chat', clickedElement: btn.index, waitedMs };
     });
@@ -635,7 +752,7 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
     if (!prompt) throw new Error('Usage: gemini-desktop-ctl spawn [--namespace <ns>] [--name <id>] [--model <name>] "<prompt>"');
 
     const result = await withUiLock(`spawn:${namespace}:${flags.name || 'auto'}`, async ({ waitedMs }) => {
-      const before = getSnapshot(backend, 350);
+      const before = await getSnapshot(backend, 350);
       const beforeChats = extractSidebarChats(before.nodes);
       const prevChat = beforeChats.find((c) => c.selected)?.title || null;
       const preExistingTitles = beforeChats.slice(0, 25).map((c) => c.title);
@@ -647,7 +764,7 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
 
       const newBtn = findNewChatButton(before.nodes);
       if (!newBtn) throw new Error('Could not find "New chat" button in Gemini Desktop.');
-      backend.clickElement(newBtn.index);
+      await backend.clickElement(newBtn.index);
       await sleep(600);
 
       let modelUsed = null;
@@ -655,11 +772,11 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
         const mRes = await setModelInternal(backend, flags.model);
         modelUsed = mRes.currentModel;
       } else {
-        const freshM = findModelButton(getSnapshot(backend, 250).nodes);
+        const freshM = findModelButton((await getSnapshot(backend, 250)).nodes);
         modelUsed = freshM?.currentModel || null;
       }
 
-      const fresh = getSnapshot(backend, 350);
+      const fresh = await getSnapshot(backend, 350);
       const input = findInputBox(fresh.nodes);
       if (!input) throw new Error('Could not find text entry area after clicking New chat.');
       await fillAndSubmitPrompt(backend, input, prompt);
@@ -670,7 +787,7 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
       const titleDeadline = Date.now() + 8000;
       while (Date.now() < titleDeadline) {
         await sleep(800);
-        const cur = getSnapshot(backend, 350);
+        const cur = await getSnapshot(backend, 350);
         const curChats = extractSidebarChats(cur.nodes);
         const brandNewByTitle = curChats.find((c) => !beforeTitleSet.has(c.title));
         const brandNewByIdx = curChats.find((c) => !beforeIndexSet.has(c.index));
@@ -775,7 +892,7 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
                 await withUiLock(`poll-inspect:${namespace}:${a.id}`, async () => {
                   matched = await switchToChatTitle(backend, a.chatTitle, a.sidebarIndex);
                   for (let attempt = 0; attempt < 12; attempt++) {
-                    const snapRes = getSnapshot(backend, 350);
+                    const snapRes = await getSnapshot(backend, 350);
                     const approval = detectApprovalPrompt(snapRes.nodes);
                     if (approval.pending) {
                       pendingApproval = { snap: snapRes.snap, approval };
@@ -786,7 +903,7 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
                     if (sErr.hasError) {
                       if (retries < maxRetries && sErr.retryButton) {
                         retries += 1;
-                        backend.clickElement(sErr.retryButton.index);
+                        await backend.clickElement(sErr.retryButton.index);
                         await sleep(1500 * retries);
                         continue;
                       }
@@ -889,14 +1006,14 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
       let finalStatus = null;
       let lastError = null;
       for (let attempt = 0; attempt < 10; attempt++) {
-        const s = getSnapshot(backend, 350);
+        const s = await getSnapshot(backend, 350);
         snap = s.snap;
         nodes = s.nodes;
         const sErr = detectSessionError(nodes);
         if (sErr.hasError) {
           if (retries < maxRetries && sErr.retryButton) {
             retries += 1;
-            backend.clickElement(sErr.retryButton.index);
+            await backend.clickElement(sErr.retryButton.index);
             await sleep(1500 * retries);
             continue;
           }
@@ -951,10 +1068,10 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
 
     const sent = await withUiLock('send', async ({ waitedMs }) => {
       if (flags['new-chat']) {
-        const { nodes } = getSnapshot(backend, 350);
+        const { nodes } = await getSnapshot(backend, 350);
         const btn = findNewChatButton(nodes);
         if (!btn) throw new Error('Could not find "New chat" button in Gemini Desktop.');
-        backend.clickElement(btn.index);
+        await backend.clickElement(btn.index);
         await sleep(600);
       }
 
@@ -962,7 +1079,7 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
         await setModelInternal(backend, flags.model);
       }
 
-      const { nodes } = getSnapshot(backend, 350);
+      const { nodes } = await getSnapshot(backend, 350);
       const input = findInputBox(nodes);
       if (!input) throw new Error('Could not find text entry area in Gemini Desktop.');
       await fillAndSubmitPrompt(backend, input, prompt);
@@ -1007,7 +1124,7 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
   }
 
   if (command === 'read-reply') {
-    const { snap, nodes } = getSnapshot(backend, 350);
+    const { snap, nodes } = await getSnapshot(backend, 350);
     const reply = extractLastReply(nodes);
     if (asJson) {
       out({ ok: Boolean(reply), windowTitle: snap.window?.title || '', reply }, true);

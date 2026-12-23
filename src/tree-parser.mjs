@@ -228,6 +228,8 @@ export function cleanAssistantText(raw) {
   return text;
 }
 
+const CONTAINER_CHROME_RE = /^(chat turn navigation|popover|sidebar|toolbar)/i;
+
 export function extractConversationTurns(nodes) {
   const turns = [];
   for (const n of nodes) {
@@ -236,6 +238,11 @@ export function extractConversationTurns(nodes) {
     } else if (n.role === 'text' && n.label && n.label.length > 0) {
       const text = cleanAssistantText(n.label);
       if (text) turns.push({ role: 'assistant', index: n.index, text });
+    } else if (n.role === 'container' && n.label && !CONTAINER_CHROME_RE.test(n.label)) {
+      const text = cleanAssistantText(n.label);
+      if (text && text.length >= 20) {
+        turns.push({ role: 'assistant', index: n.index, text });
+      }
     }
   }
   return turns;

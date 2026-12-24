@@ -205,8 +205,8 @@ function getSidebarIndexRange(nodes) {
   return { start: sidebarIdx, end };
 }
 
-/** A row in the sidebar reads "<title>, <state>" while its task needs watching. */
-const CHAT_STATES = { 'in progress': 'in_progress', 'needs attention': 'needs_attention' };
+/** A sidebar row reads "<title>, <badge>" while its task runs, waits for the user, or has an unseen result. */
+const CHAT_STATES = { 'in progress': 'in_progress', 'needs attention': 'needs_attention', ready: 'ready' };
 
 /** How far apart, in elements, the buttons of one permission card can be. */
 const CARD_SPAN = 8;
@@ -415,7 +415,7 @@ export function extractSidebarChats(nodes) {
     if (!passedAllHeader) continue;
     if (/^Filter chats/i.test(cleanLabel)) continue;
 
-    const [, title, suffix] = cleanLabel.match(/^(.*?)(?:,\s*(In progress|Needs attention))?$/i);
+    const [, title, suffix] = cleanLabel.match(/^(.*?)(?:,\s*(In progress|Needs attention|Ready))?$/i);
     const state = CHAT_STATES[suffix?.toLowerCase()] || null;
     const selected = n.flags.some((f) => f.toLowerCase() === 'selected');
 

@@ -151,6 +151,7 @@ export class FakeGemini {
     const [kind, id] = el.key.split(':');
     if (kind === 'chat') {
       if (this.clickOpensChat) this.openId = Number(id);
+      if (this.open?.state === 'Ready') this.open.state = null;
     } else if (el.label === 'New chat') this.openId = null;
     else if (kind === 'mode') this.mode = id.toLowerCase();
     else if (kind === 'model') this.popover = !this.popover;
@@ -189,7 +190,8 @@ export class FakeGemini {
         chat.state = 'Needs attention';
         return;
       }
-      chat.state = null;
+      // A result the user has not looked at yet gets a badge.
+      chat.state = this.openId === chat.id ? null : 'Ready';
       chat.turns.push({ role: 'assistant', text: this.reply });
     }, this.replyAfterMs).unref();
   }

@@ -919,7 +919,7 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
       generating: isGenerating(nodes),
       approvalPending: approval.pending,
       approvalButtons: approval.buttons,
-      approvalRequest: approval.pending ? { id: approval.id, context: approval.context } : null,
+      approvalRequest: approval.pending ? { id: approval.id, context: approval.context, parts: approval.parts } : null,
       sessionError: detectSessionError(nodes),
       elementCount: snap.elementCount,
       hasInputBox: Boolean(findInputBox(nodes)),

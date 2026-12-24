@@ -26,6 +26,13 @@ test('recorded window: sidebar rows carry a title and a state', () => {
   assert.ok(chats.every((c) => !/in progress|needs attention/i.test(c.title)));
 });
 
+test('all three sidebar badges are split from the title', () => {
+  const chats = p.extractSidebarChats(
+    p.parseTree(['0 list Sidebar', '\t1 button All', '\t2 button One, In progress', '\t3 button Two, Needs attention', '\t4 button Three, Ready', '\t5 button Four, five'].join('\n'))
+  );
+  assert.deepEqual(chats.map((c) => [c.title, c.state]), [['One', 'in_progress'], ['Two', 'needs_attention'], ['Three', 'ready'], ['Four, five', null]]);
+});
+
 test('recorded window: the transcript alternates between user and answer', () => {
   const turns = p.extractConversationTurns(nodes);
   assert.equal(turns.filter((t) => t.role === 'user').length, 9);

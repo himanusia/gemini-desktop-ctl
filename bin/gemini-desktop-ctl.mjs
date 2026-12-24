@@ -140,12 +140,19 @@ const HINTS = { sidebar: 7, newChat: 5 };
 
 async function getSnapshot(backend, { rootIndex = null } = {}) {
   const { snapshot: snap } = await backend.getAppState({ rootIndex });
-  const nodes = parseTree(snap.treeText || '');
-  if (rootIndex == null) {
-    HINTS.sidebar = findSidebar(nodes)?.index ?? HINTS.sidebar;
-    HINTS.newChat = findNewChatButton(nodes)?.index ?? HINTS.newChat;
-  }
-  return { snap, nodes };
+  return parseWindow(snap);
+}
+
+function parseWindow(snap) {
+  const nodes = parseTree(snap?.treeText || '');
+  HINTS.sidebar = findSidebar(nodes)?.index ?? HINTS.sidebar;
+  HINTS.newChat = findNewChatButton(nodes)?.index ?? HINTS.newChat;
+  return { snap: snap || {}, nodes };
+}
+
+/** Clicks an element. Like every action, it returns the window as it looked right after, which can save a read. */
+async function click(backend, index) {
+  return parseWindow((await backend.clickElement(index)).snapshot);
 }
 
 function findSidebar(nodes) {
@@ -229,7 +236,7 @@ async function openModelPopover(backend, before) {
       await sleep(400);
       continue;
     }
-    await backend.clickElement(modelBtn.index);
+    await click(backend, modelBtn.index);
     await sleep(700);
     const after = await getSnapshot(backend);
     const options = extractModelOptions(after.nodes, before.nodes);
@@ -268,7 +275,7 @@ async function setModelInternal(backend, query) {
     throw new Error(`No model matched "${query}". Available: ${avail}`);
   }
 
-  await backend.clickElement(match.index);
+  await click(backend, match.index);
   await sleep(600);
   const currentModel = findModelButton((await getSnapshot(backend)).nodes)?.currentModel || match.name;
   return { changed: previousModel !== currentModel, previousModel, currentModel, selectedOption: match };
@@ -290,7 +297,7 @@ async function ensureNewChatMode(backend, mode = 'task') {
       return { mode: targetMode, found: true, changed: false, elementIndex: modeBtn.index };
     }
     try {
-      await backend.clickElement(modeBtn.index);
+      await click(backend, modeBtn.index);
       await sleep(350);
       return { mode: targetMode, found: true, changed: true, elementIndex: modeBtn.index };
     } catch (err) {
@@ -324,7 +331,7 @@ function findChat(chats, query, { exact = false } = {}) {
 /** Clicks one sidebar row and waits until Gemini shows it as the open chat. */
 async function openRow(backend, row) {
   if (row.selected) return row;
-  await backend.clickElement(row.index);
+  await click(backend, row.index);
   for (let attempt = 0; attempt < 6; attempt++) {
     await sleep(400);
     const now = (await readSidebar(backend)).chats.find((c) => c.selected);
@@ -413,7 +420,7 @@ async function openNewChat(backend, mode) {
   const { nodes } = await readPart(backend, HINTS.newChat, findNewChatButton);
   const btn = findNewChatButton(nodes);
   if (!btn) throw new Error('Could not find "New chat" button in Gemini Desktop.');
-  await backend.clickElement(btn.index);
+  await click(backend, btn.index);
   for (let attempt = 0; previous; attempt++) {
     await sleep(400);
     if (!sameTitle((await readSidebar(backend)).openTitle, previous)) break;
@@ -450,18 +457,12 @@ async function submitPrompt(backend, prompt, expectedTitle) {
   return { title: openChatTitle(seen.snap, extractSidebarChats(seen.nodes)), firstMessage: extractFirstUserHeading(seen.nodes) };
 }
 
-/** Every action returns the window as it looked right after, which can save a read. */
-function parseResult(result) {
-  const snap = result?.snapshot || {};
-  return { snap, nodes: parseTree(snap.treeText || '') };
-}
-
 /** Types the prompt and sends it. `assertOpen` runs right before sending. Returns the window right after. */
 async function fillAndSubmitPrompt(backend, input, prompt, assertOpen) {
   let filled = null;
   if (input.flags.some((f) => f.toLowerCase() === 'settable')) {
     try {
-      filled = parseResult(await backend.setValue(input.index, prompt));
+      filled = parseWindow((await backend.setValue(input.index, prompt)).snapshot);
     } catch {
       // It may have worked anyway, and pasting on top would send the prompt twice in one message.
       filled = await getSnapshot(backend);
@@ -473,9 +474,9 @@ async function fillAndSubmitPrompt(backend, input, prompt, assertOpen) {
     }
   }
   if (!filled) {
-    await backend.clickElement(input.index);
+    await click(backend, input.index);
     await sleep(200);
-    filled = parseResult(await backend.pasteText(prompt));
+    filled = parseWindow((await backend.pasteText(prompt)).snapshot);
   }
 
   for (let attempt = 0; ; attempt++) {
@@ -486,11 +487,11 @@ async function fillAndSubmitPrompt(backend, input, prompt, assertOpen) {
     await assertOpen();
     try {
       const sendBtn = findSendButton(filled.nodes);
-      if (sendBtn) return parseResult(await backend.clickElement(sendBtn.index));
+      if (sendBtn) return await click(backend, sendBtn.index);
       const freshInput = findInputBox(filled.nodes);
-      if (freshInput) await backend.clickElement(freshInput.index);
+      if (freshInput) await click(backend, freshInput.index);
       await sleep(100);
-      return parseResult(await backend.pressKey('Return'));
+      return parseWindow((await backend.pressKey('Return')).snapshot);
     } catch (err) {
       if (attempt > 0 || !isStaleElementError(err)) throw err;
       filled = await getSnapshot(backend);
@@ -586,7 +587,7 @@ async function inspectAgent(backend, agent, { maxRetries }) {
     if (error.hasError) {
       if (retries >= maxRetries || !error.retryButton) return { ...base, status: 'failed', lastError: error.message };
       retries += 1;
-      await backend.clickElement(error.retryButton.index);
+      await click(backend, error.retryButton.index);
       await sleep(1500 * retries);
       continue;
     }
@@ -616,7 +617,7 @@ async function clickApproval(backend, pin, requestId) {
   if (!approval.pending) return { clicked: null, status: 'no_approval_pending' };
   if (requestId && approval.id !== requestId) return { clicked: null, status: 'request_changed' };
   const clicked = pickApproveButton(approval.buttons);
-  await backend.clickElement(clicked.index);
+  await click(backend, clicked.index);
   await sleep(600);
   return { clicked, status: 'approved' };
 }
@@ -676,7 +677,7 @@ async function waitUntilDone(
       if (error.hasError) {
         if (retries >= maxRetries || !error.retryButton) return { error };
         retries += 1;
-        await backend.clickElement(error.retryButton.index);
+        await click(backend, error.retryButton.index);
         return { retried: true };
       }
       return { busy: isBusy(seen), reply: answerTo(seen.nodes) };
@@ -896,7 +897,7 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
       if (!err.retryButton) {
         return { ok: false, action: 'retry', error: 'No "Try again" button detected.', sessionError: err, windowTitle: snap.window?.title || '', waitedMs };
       }
-      await backend.clickElement(err.retryButton.index);
+      await click(backend, err.retryButton.index);
       await sleep(600);
       return { ok: true, action: 'retry', clickedElement: err.retryButton.index, windowTitle: snap.window?.title || '', waitedMs };
     });

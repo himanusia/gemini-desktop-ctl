@@ -232,7 +232,7 @@ test('spawn waits for a slow title and tracks the right chat', async (t) => {
 
 test('spawn then poll --read returns the answer, and the agent ends completed', async (t) => {
   const env = await setup(t, { chats: [ALPHA], open: 'Alpha', reply: 'one two three', replyAfterMs: 4000 });
-  await env.ctl('spawn', '--name', 'w1', 'count to three');
+  await env.ctl('spawn', '--name', 'w1', 'count to three', '--return-to-prev');
   const { json } = await env.ctl('poll', 'w1', '--read', '--return-to', 'Alpha', '--timeout', '20000');
   assert.equal(json.ok, true);
   assert.equal(json.agents[0].reply, 'one two three');

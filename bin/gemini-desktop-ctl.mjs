@@ -29,6 +29,7 @@ import {
 import { loadRegistry, saveRegistry, upsertAgent, listAgents, getAgent, clearAgents } from '../src/registry.mjs';
 import { withUiLock, isLockOwnerAlive } from '../src/lock.mjs';
 import { requestTelegramConfirmation } from '../src/telegram-confirm.mjs';
+import { waitForUser, isWindowUnavailable } from '../src/user-activity.mjs';
 import { discoverPlugins, resolvePlugin, execPlugin } from '../src/plugins.mjs';
 
 function sleep(ms) {
@@ -185,6 +186,9 @@ function openChatTitle(snap, chats) {
 }
 
 function out(data, asJson) {
+  if (strandedFrom && data && typeof data === 'object') {
+    data.warning = `Could not switch back to "${strandedFrom}"; another chat is open in Gemini now.`;
+  }
   if (asJson) {
     console.log(JSON.stringify(data, null, 2));
   } else if (typeof data === 'string') {
@@ -262,6 +266,7 @@ async function setModelInternal(backend, query) {
   const previousModel = findModelButton(before.nodes)?.currentModel;
   if (!previousModel) throw new Error('Could not find "Choose model" button in Gemini Desktop.');
   if (previousModel.toLowerCase() === q) return { changed: false, previousModel, currentModel: previousModel };
+  await waitForUser();
 
   const { options } = await openModelPopover(backend, before);
   const match =
@@ -334,8 +339,13 @@ const transcriptKey = (nodes) => JSON.stringify(extractConversationTurns(nodes).
  * Clicks one sidebar row and waits until Gemini shows it as the open chat. The transcript follows a moment
  * after the sidebar, so callers that go on to read it pass `settle` to wait until the old one is gone.
  */
-async function openRow(backend, row, { settle = false, nth = 0 } = {}) {
+async function openRow(backend, row, { settle = false, nth = 0, goingBack = false } = {}) {
   if (row.selected) return row;
+  // Look the row up again right before the click: every wait and read in between can change the elements.
+  if (!goingBack) {
+    const { chats } = await leaveChat(backend);
+    if (!settle) row = findChat(chats, row.title, { exact: true });
+  }
   let before = null;
   if (settle) {
     before = (await getSnapshot(backend)).nodes;
@@ -381,10 +391,32 @@ async function switchToChat(backend, query, opts = {}) {
   }
 }
 
-/** Puts the user's chat back. Not worth failing the command over. */
+let strandedFrom = null;
+let leftChat = null;
+
+/** Before the first switch: waits for the user to stop typing and remembers what they had open. Returns the sidebar. */
+async function leaveChat(backend) {
+  await waitForUser();
+  const sidebar = await readSidebar(backend);
+  leftChat ??= { backend, title: sidebar.openTitle };
+  return sidebar;
+}
+
+/** Puts the user's chat back and returns its title. Failing does not undo the command, but `out` reports it. */
 async function returnTo(backend, title) {
-  if (!title) return;
-  try { await switchToChat(backend, title, { exact: true }); } catch {}
+  if (!title) return null;
+  for (let attempt = 0; attempt < 6; attempt++) {
+    if (attempt > 0) await sleep(1000 * attempt);
+    try {
+      await switchToChat(backend, title, { exact: true, goingBack: true });
+      strandedFrom = null;
+      return title;
+    } catch (err) {
+      if (/^No sidebar chat matched|is ambiguous/.test(err.message)) break; // trying again will not help
+    }
+  }
+  strandedFrom = title;
+  return null;
 }
 
 /** Whether a user message in the transcript is this prompt. Gemini may drop its line breaks and markdown. */
@@ -458,6 +490,7 @@ async function pinChat(backend, query = null) {
 }
 
 async function openNewChat(backend, mode) {
+  await leaveChat(backend);
   const { openTitle: previous } = await readSidebar(backend);
   const { nodes } = await readPart(backend, HINTS.newChat, findNewChatButton);
   const btn = findNewChatButton(nodes);
@@ -470,6 +503,9 @@ async function openNewChat(backend, mode) {
   }
   return { ...(await ensureNewChatMode(backend, mode)), clickedElement: btn.index };
 }
+
+/** What Gemini shows in an empty message box. */
+const PLACEHOLDER_RE = /^(what[’']s next\?|(describe|assign) (a|your) task|ask gemini)?$/i;
 
 /**
  * Submits a prompt to the open chat, which must be `expectedTitle` (null: a new chat), and waits until the
@@ -484,6 +520,11 @@ async function submitPrompt(backend, prompt, expectedTitle) {
   assertOpen(openChatTitle(before.snap, extractSidebarChats(before.nodes)));
   const input = findInputBox(before.nodes);
   if (!input) throw new Error('Could not find text entry area in Gemini Desktop.');
+  const typed = input.label.replace(/^.*?Value:\s*/i, '');
+  if (findSendButton(before.nodes) && !PLACEHOLDER_RE.test(typed) && !isPrompt(typed, prompt)) {
+    throw new Error('There is unsent text in the message box. Nothing was sent; send or clear it first.');
+  }
+  await waitForUser();
   const count = (nodes) => userTurns(nodes).filter((t) => isPrompt(t.text, prompt)).length;
   const already = count(before.nodes);
 
@@ -585,6 +626,7 @@ async function syncAgents(backend, { namespace = 'default', allNamespaces = fals
       .filter((c) => !claimed.has(normalizeForMatch(c.title)) && lost.some((a) => couldBe(a, c)))
       .slice(0, 8);
     const found = new Map(lost.map((a) => [a, []]));
+    let unread = null;
     for (const row of candidates) {
       try {
         await openRow(backend, row, { settle: true, nth: rowsNamed(row.title).indexOf(row) });
@@ -592,10 +634,13 @@ async function syncAgents(backend, { namespace = 'default', allNamespaces = fals
         for (const agent of lost) {
           if (first && agent.promptPreview && isPrompt(first, agent.promptPreview)) found.get(agent).push(row);
         }
-      } catch {}
+      } catch (err) {
+        if (isWindowUnavailable(err)) unread = err;
+      }
     }
     for (const [agent, rows] of found) {
       if (rows.length === 1) applyRow(agent, rows[0]);
+      else if (rows.length === 0 && unread) agent.lastError = unread.message;
       else if (isActive(agent)) {
         agent.status = 'missing';
         agent.lastError = rows.length ? 'Several chats start with this prompt.' : 'Its chat is not in the sidebar.';
@@ -730,7 +775,13 @@ async function waitUntilDone(
   };
 
   while (Date.now() < deadline) {
-    const seen = await withUiLock('wait', look);
+    let seen;
+    try {
+      seen = await withUiLock('wait', look);
+    } catch (err) {
+      if (!isWindowUnavailable(err)) throw err;
+      seen = { busy: true };
+    }
     if (seen.approval) {
       const { approval, question } = seen;
       if (tgConfirm && approval.pending && approval.buttons.length) {
@@ -954,6 +1005,10 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
     let userChat = null;
     let pin = null;
 
+    const goBack = async () => {
+      const back = flags['return-to'] || (flags['return-to-prev'] && userChat);
+      return back ? withUiLock('approve-return', () => returnTo(backend, back)) : null;
+    };
     const seen = await withUiLock(`approve:${chatQuery || 'active'}`, async ({ waitedMs }) => {
       userChat = (await readSidebar(backend)).openTitle;
       pin = await pinChat(backend, chatQuery);
@@ -965,6 +1020,9 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
       const approval = chat && detectApprovalPrompt(chat.nodes);
       if (!approval?.pending) return { ok: false, action: 'approve', status: chat ? 'no_approval_pending' : 'chat_not_open', waitedMs };
       return { ok: true, action: 'approve', status: 'awaiting_confirmation', approval, waitedMs };
+    }).catch(async (err) => {
+      await goBack();
+      throw err;
     });
 
     const { approval, ...res } = seen;
@@ -972,13 +1030,11 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
       const gate = await confirmOnTelegram(backend, pin, approval, notifyTopic);
       Object.assign(res, gate, { ok: Boolean(gate.clicked), status: gate.clicked ? 'approved' : gate.decision });
     } else if (approval) {
-      Object.assign(res, { buttons: approval.buttons, context: approval.context, request: approval.id });
+      Object.assign(res, { buttons: approval.buttons, context: approval.context, parts: approval.parts, request: approval.id });
     }
 
-    const back = flags['return-to'] || (flags['return-to-prev'] && userChat);
-    if (back) await withUiLock('approve-return', () => returnTo(backend, back));
-
-    out({ ...res, chatTitle: pin.title, windowTitle: `Gemini — ${pin.title}` }, asJson);
+    const returnedTo = await goBack();
+    out({ ...res, returnedTo, chatTitle: pin.title, windowTitle: `Gemini — ${pin.title}` }, asJson);
     if (!res.ok) process.exit(1);
     return;
   }
@@ -1127,8 +1183,8 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
         { namespace }
       );
 
-      if (flags['return-to-prev']) await returnTo(backend, prevChat);
-      return { ok: true, agent: record, waitedMs, returnedTo: flags['return-to-prev'] ? prevChat : null };
+      const returnedTo = flags['return-to-prev'] ? await returnTo(backend, prevChat) : null;
+      return { ok: true, agent: record, waitedMs, returnedTo };
     });
 
     out(result, asJson);
@@ -1180,7 +1236,7 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
         try {
           found = await inspectAgent(backend, agent, { maxRetries });
         } catch (e) {
-          found = { status: 'failed', lastError: e.message, reply: null };
+          found = { status: isWindowUnavailable(e) ? 'running' : 'failed', lastError: e.message, reply: null };
         }
         await returnTo(backend, openTitle);
         return found;
@@ -1341,7 +1397,10 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
   throw new Error(`Unknown command "${command}". Run "gemini-desktop-ctl --help".`);
 }
 
-main().catch((err) => {
-  console.error(JSON.stringify({ ok: false, error: err.message }));
+main().catch(async (err) => {
+  // A command that worked may leave its chat open on purpose. One that failed has no reason to.
+  if (leftChat) await withUiLock('return-after-error', () => returnTo(leftChat.backend, leftChat.title)).catch(() => {});
+  const warning = strandedFrom ? { warning: `Could not switch back to "${strandedFrom}"; another chat is open in Gemini now.` } : {};
+  console.error(JSON.stringify({ ok: false, error: err.message, ...warning }));
   process.exit(1);
 });

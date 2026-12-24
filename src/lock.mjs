@@ -80,7 +80,7 @@ function removeDeadLock(lockPath) {
 }
 
 /** Runs `fn` while holding the cross-process UI lock. A living owner is never pushed out, however slow it is. */
-export async function withUiLock(label, fn, { lockPath = DEFAULT_LOCK_PATH, timeoutMs = 90000 } = {}) {
+export async function withUiLock(label, fn, { lockPath = DEFAULT_LOCK_PATH, timeoutMs = 240000 } = {}) {
   fs.mkdirSync(path.dirname(lockPath), { recursive: true });
   const startedWait = Date.now();
   const token = crypto.randomUUID();

@@ -18,6 +18,8 @@ import {
   extractModelOptions,
   isGenerating,
   detectApprovalPrompt,
+  pickApproveButton,
+  detectInteractiveQuestion,
   detectSessionError,
   extractSidebarChats,
   extractConversationTurns,
@@ -25,7 +27,7 @@ import {
   extractLastReply,
 } from '../src/tree-parser.mjs';
 import { loadRegistry, saveRegistry, upsertAgent, listAgents, getAgent, clearAgents } from '../src/registry.mjs';
-import { withUiLock } from '../src/lock.mjs';
+import { withUiLock, isLockOwnerAlive } from '../src/lock.mjs';
 import { requestTelegramConfirmation } from '../src/telegram-confirm.mjs';
 import { discoverPlugins, resolvePlugin, execPlugin } from '../src/plugins.mjs';
 
@@ -99,9 +101,9 @@ function sendTgNotify(msg, topic = 'Reports & General') {
   }
 }
 
-function notifyApproval(windowTitle, buttons, topic = 'Reports & General') {
-  const labels = buttons.map((b) => b.label).join(', ');
-  const msg = `Gemini Desktop menunggu persetujuan di "${windowTitle}": [${labels}]. Silakan review dan klik manual.`;
+function notifyApproval(chatTitle, approval, topic = 'Reports & General') {
+  const asked = [approval.context, approval.buttons.map((b) => b.label).join(', ')].filter(Boolean).join(' | ');
+  const msg = `Gemini Desktop menunggu persetujuan di "${chatTitle}"${asked ? `: ${asked}` : ''}. Silakan review dan klik manual.`;
   return sendTgNotify(msg, topic);
 }
 
@@ -114,12 +116,18 @@ function notifyDone(summary, topic = 'Reports & General') {
   return sendTgNotify(summary, topic);
 }
 
-function createBackend(flags) {
+// Element indexes belong to an RPC session. Commands that hold the UI lock share one, so the next command can
+// reuse its indexes; the others get their own, so they never renumber elements under a command that is clicking.
+const LOCKED_SESSION = 'gemini-desktop-ctl-ui';
+const UNLOCKED_COMMANDS = new Set(['doctor', 'status', 'read-reply']);
+
+function createBackend(flags, command) {
   const backendName = flags.backend || process.env.GEMINI_CTL_BACKEND || 'orca';
   if (backendName !== 'orca') {
     throw new Error(`Unsupported backend "${backendName}". Available: orca`);
   }
   return new OrcaComputerBackend({
+    session: UNLOCKED_COMMANDS.has(command) ? `gemini-desktop-ctl-${process.pid}` : LOCKED_SESSION,
     windowId: flags['window-id'] ? Number(flags['window-id']) : null,
     transport: flags.transport || process.env.GEMINI_CTL_TRANSPORT || 'rpc',
     timeoutMs: flags['rpc-timeout'] ? Number(flags['rpc-timeout']) : undefined,
@@ -127,11 +135,46 @@ function createBackend(flags) {
   });
 }
 
-async function getSnapshot(backend, maxElements = 350) {
-  const res = await backend.getAppState({ maxElements });
-  const snap = res.snapshot;
+// Where these elements sit in a fresh read. Only a hint: every use checks what it actually found there.
+const HINTS = { sidebar: 7, newChat: 5 };
+
+async function getSnapshot(backend, { rootIndex = null } = {}) {
+  const { snapshot: snap } = await backend.getAppState({ rootIndex });
   const nodes = parseTree(snap.treeText || '');
+  if (rootIndex == null) {
+    HINTS.sidebar = findSidebar(nodes)?.index ?? HINTS.sidebar;
+    HINTS.newChat = findNewChatButton(nodes)?.index ?? HINTS.newChat;
+  }
   return { snap, nodes };
+}
+
+function findSidebar(nodes) {
+  return nodes.find((n) => n.role === 'list' && /sidebar/i.test(n.label)) || null;
+}
+
+/** Reads one part of the window. Falls back to the whole window when the hint is stale. */
+async function readPart(backend, hint, find) {
+  try {
+    const part = await getSnapshot(backend, { rootIndex: hint });
+    if (find(part.nodes)) return part;
+  } catch (err) {
+    if (!isStaleElementError(err)) throw err;
+  }
+  return getSnapshot(backend);
+}
+
+/** The chat list, without paying for the transcript of the open chat. */
+async function readSidebar(backend) {
+  const { snap, nodes } = await readPart(backend, HINTS.sidebar, findSidebar);
+  const chats = extractSidebarChats(nodes);
+  return { chats, openTitle: openChatTitle(snap, chats) };
+}
+
+function openChatTitle(snap, chats) {
+  const selected = chats.find((c) => c.selected);
+  if (selected) return selected.title;
+  const title = String(snap.window?.title || '').replace(/^Gemini(\s+[—-]\s+|$)/i, '').trim();
+  return title || null;
 }
 
 function out(data, asJson) {
@@ -172,22 +215,15 @@ function inspectLockFile() {
   try {
     const info = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
     const ageMs = Date.now() - Date.parse(info.acquiredAt || 0);
-    let pidAlive = false;
-    try {
-      process.kill(info.pid, 0);
-      pidAlive = true;
-    } catch (e) {
-      pidAlive = e.code === 'EPERM';
-    }
-    return { present: true, path: lockPath, ...info, ageMs, pidAlive };
+    return { present: true, path: lockPath, ...info, ageMs, pidAlive: isLockOwnerAlive(info) };
   } catch (err) {
     return { present: true, path: lockPath, parseError: err.message };
   }
 }
 
-async function openModelPopoverWithRetry(backend) {
+async function openModelPopover(backend, before) {
   for (let attempt = 0; attempt < 3; attempt++) {
-    const before = await getSnapshot(backend, 400);
+    if (attempt > 0) before = await getSnapshot(backend);
     const modelBtn = findModelButton(before.nodes);
     if (!modelBtn) {
       await sleep(400);
@@ -195,19 +231,17 @@ async function openModelPopoverWithRetry(backend) {
     }
     await backend.clickElement(modelBtn.index);
     await sleep(700);
-    const after = await getSnapshot(backend, 400);
+    const after = await getSnapshot(backend);
     const options = extractModelOptions(after.nodes, before.nodes);
-    if (options.length > 0) {
-      return { modelBtn, options };
-    }
+    if (options.length > 0) return { modelBtn, options };
     try { await backend.pressKey('Escape'); } catch {}
     await sleep(400);
   }
-  return { modelBtn: findModelButton((await getSnapshot(backend, 400)).nodes), options: [] };
+  return { modelBtn: findModelButton((await getSnapshot(backend)).nodes), options: [] };
 }
 
 async function listModelsInternal(backend) {
-  const { modelBtn, options } = await openModelPopoverWithRetry(backend);
+  const { modelBtn, options } = await openModelPopover(backend, await getSnapshot(backend));
   if (!modelBtn) throw new Error('Could not find "Choose model" button in Gemini Desktop.');
   try { await backend.pressKey('Escape'); } catch {}
   await sleep(200);
@@ -217,13 +251,12 @@ async function listModelsInternal(backend) {
 async function setModelInternal(backend, query) {
   const q = String(query || '').trim().toLowerCase();
   if (!q) throw new Error('Model name is required.');
-  const initialBtn = findModelButton((await getSnapshot(backend, 400)).nodes);
-  if (!initialBtn) throw new Error('Could not find "Choose model" button in Gemini Desktop.');
-  if (initialBtn.currentModel.toLowerCase() === q) {
-    return { changed: false, previousModel: initialBtn.currentModel, currentModel: initialBtn.currentModel };
-  }
+  const before = await getSnapshot(backend);
+  const previousModel = findModelButton(before.nodes)?.currentModel;
+  if (!previousModel) throw new Error('Could not find "Choose model" button in Gemini Desktop.');
+  if (previousModel.toLowerCase() === q) return { changed: false, previousModel, currentModel: previousModel };
 
-  const { modelBtn, options } = await openModelPopoverWithRetry(backend);
+  const { options } = await openModelPopover(backend, before);
   const match =
     options.find((o) => o.name.toLowerCase() === q) ||
     options.find((o) => o.name.toLowerCase().includes(q) || o.description.toLowerCase().includes(q)) ||
@@ -237,24 +270,18 @@ async function setModelInternal(backend, query) {
 
   await backend.clickElement(match.index);
   await sleep(600);
-  const verify = await getSnapshot(backend, 350);
-  const afterBtn = findModelButton(verify.nodes);
-  return {
-    changed: (modelBtn?.currentModel || initialBtn.currentModel) !== (afterBtn?.currentModel || match.name),
-    previousModel: modelBtn?.currentModel || initialBtn.currentModel,
-    currentModel: afterBtn?.currentModel || match.name,
-    selectedOption: match,
-  };
+  const currentModel = findModelButton((await getSnapshot(backend)).nodes)?.currentModel || match.name;
+  return { changed: previousModel !== currentModel, previousModel, currentModel, selectedOption: match };
 }
 
 function isStaleElementError(err) {
-  return /stale|element_not_found|element_not_clickable/i.test(String(err?.message || err || ''));
+  return /stale|element_not_found|element_not_clickable|no longer in this window|changed since the last snapshot/i.test(String(err?.message || err || ''));
 }
 
 async function ensureNewChatMode(backend, mode = 'task') {
   const targetMode = String(mode || 'task').trim().toLowerCase() === 'chat' ? 'chat' : 'task';
   for (let attempt = 0; attempt < 2; attempt++) {
-    const { nodes } = await getSnapshot(backend, 350);
+    const { nodes } = await getSnapshot(backend);
     const modeBtn = findModeButton(nodes, targetMode);
     if (!modeBtn) {
       return { mode: targetMode, found: false, changed: false };
@@ -277,96 +304,196 @@ async function ensureNewChatMode(backend, mode = 'task') {
   return { mode: targetMode, found: false, changed: false };
 }
 
-async function switchToChatTitle(backend, query, preferredIndex = null) {
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const { nodes } = await getSnapshot(backend, 120);
-    const chats = extractSidebarChats(nodes);
-    let match = null;
-    if (query) {
-      const q = query.toLowerCase();
-      match =
-        chats.find((c) => c.title.toLowerCase() === q) ||
-        chats.find((c) => c.title.toLowerCase().includes(q)) ||
-        null;
+function sameTitle(a, b) {
+  return normalizeForMatch(a) === normalizeForMatch(b);
+}
+
+/** Exactly one chat, or an error. Guessing between two would put a message or an approval in the wrong one. */
+function findChat(chats, query, { exact = false } = {}) {
+  let hits = chats.filter((c) => sameTitle(c.title, query));
+  if (hits.length === 0 && !exact) {
+    hits = chats.filter((c) => normalizeForMatch(c.title).includes(normalizeForMatch(query)));
+  }
+  if (hits.length === 0) throw new Error(`No sidebar chat matched "${query}".`);
+  if (hits.length > 1) {
+    throw new Error(`"${query}" is ambiguous, ${hits.length} chats match: ${hits.map((c) => `"${c.title}"`).join(', ')}. Nothing was clicked.`);
+  }
+  return hits[0];
+}
+
+/** Clicks one sidebar row and waits until Gemini shows it as the open chat. */
+async function openRow(backend, row) {
+  if (row.selected) return row;
+  await backend.clickElement(row.index);
+  for (let attempt = 0; attempt < 6; attempt++) {
+    await sleep(400);
+    const now = (await readSidebar(backend)).chats.find((c) => c.selected);
+    if (now && sameTitle(now.title, row.title)) return now;
+  }
+  throw new Error(`Clicked "${row.title}" but Gemini did not open it.`);
+}
+
+async function switchToChat(backend, query, opts) {
+  for (let attempt = 0; ; attempt++) {
+    const { chats } = await readSidebar(backend);
+    try {
+      return await openRow(backend, findChat(chats, query, opts));
+    } catch (err) {
+      if (attempt > 0 || !isStaleElementError(err)) throw err;
+      await sleep(250);
     }
-    if (!match && preferredIndex != null) {
-      match = chats.find((c) => c.index === preferredIndex) || null;
-    }
-    if (!match) {
-      throw new Error(`No sidebar chat matched "${query}" (index: ${preferredIndex}).`);
-    }
-    if (!match.selected) {
-      try {
-        await backend.clickElement(match.index);
-        await sleep(550);
-      } catch (err) {
-        if (attempt === 0 && isStaleElementError(err)) {
-          await sleep(250);
-          continue;
-        }
-        throw err;
-      }
-    }
-    return match;
   }
 }
 
-async function fillAndSubmitPrompt(backend, inputNode, prompt) {
-  let currentInput = inputNode;
-  let filled = false;
-  if (currentInput.flags.some((f) => f.toLowerCase() === 'settable')) {
+/** Puts the user's chat back. Not worth failing the command over. */
+async function returnTo(backend, title) {
+  if (!title) return;
+  try { await switchToChat(backend, title, { exact: true }); } catch {}
+}
+
+/** Whether a user message in the transcript is this prompt. Gemini may drop its line breaks and markdown. */
+function isPrompt(text, prompt) {
+  const key = (s) => (normalizeForMatch(s).match(/[\p{L}\p{N}]+/gu) || []).join('') || normalizeForMatch(s);
+  const [short, long] = [key(text), key(prompt)].sort((a, b) => a.length - b.length);
+  return short === long || (short.length >= 30 && long.startsWith(short));
+}
+
+function userTurns(nodes) {
+  return extractConversationTurns(nodes).filter((t) => t.role === 'user');
+}
+
+/**
+ * A pin names the one chat a command is about: { title, firstMessage }. The first message tells chats with
+ * equal titles apart and recognises a chat that Gemini renamed.
+ */
+function matchesPin(pin, { title, chats, nodes }) {
+  const first = extractFirstUserHeading(nodes);
+  const sameStart = Boolean(first && pin.firstMessage && isPrompt(first, pin.firstMessage));
+  const twins = chats.filter((c) => sameTitle(c.title, pin.title)).length;
+  const ok = sameTitle(title, pin.title) ? twins < 2 || !pin.firstMessage || sameStart : twins === 0 && sameStart;
+  if (!ok) return false;
+  pin.title = title;
+  pin.firstMessage ||= first;
+  return true;
+}
+
+/** Reads the open chat in full, or returns null unless it is the pinned one from start to end of the read. */
+async function readPinned(backend, pin) {
+  const { snap, nodes } = await getSnapshot(backend);
+  const chats = extractSidebarChats(nodes);
+  const title = openChatTitle(snap, chats);
+  if (!matchesPin(pin, { title, chats, nodes })) return null;
+  // A long transcript takes seconds to read, enough for the user to switch chats halfway.
+  if (!sameTitle((await readSidebar(backend)).openTitle, title)) return null;
+  return { snap, nodes, row: chats.find((c) => c.selected) || null };
+}
+
+/** Like readPinned, but opens the chat first if needed. The caller puts the previous chat back. */
+async function openPinned(backend, pin) {
+  const { chats, openTitle } = await readSidebar(backend);
+  if (sameTitle(openTitle, pin.title) || !chats.some((c) => sameTitle(c.title, pin.title))) return readPinned(backend, pin);
+  await switchToChat(backend, pin.title, { exact: true });
+  const seen = await readPinned(backend, pin);
+  // The sidebar switches a moment before the transcript does.
+  if (seen && isPrompt(extractFirstUserHeading(seen.nodes) || '', pin.firstMessage)) return seen;
+  await sleep(500);
+  return readPinned(backend, pin);
+}
+
+/** Pins the chat that matches `query`, or the open one. */
+async function pinChat(backend, query = null) {
+  const { chats, openTitle } = await readSidebar(backend);
+  const title = query ? findChat(chats, query).title : openTitle;
+  if (!title) throw new Error('No chat is open in Gemini Desktop.');
+  return { title, firstMessage: null };
+}
+
+async function openNewChat(backend, mode) {
+  const { openTitle: previous } = await readSidebar(backend);
+  const { nodes } = await readPart(backend, HINTS.newChat, findNewChatButton);
+  const btn = findNewChatButton(nodes);
+  if (!btn) throw new Error('Could not find "New chat" button in Gemini Desktop.');
+  await backend.clickElement(btn.index);
+  for (let attempt = 0; previous; attempt++) {
+    await sleep(400);
+    if (!sameTitle((await readSidebar(backend)).openTitle, previous)) break;
+    if (attempt === 5) throw new Error(`Clicked "New chat" but "${previous}" is still open.`);
+  }
+  return { ...(await ensureNewChatMode(backend, mode)), clickedElement: btn.index };
+}
+
+/**
+ * Submits a prompt to the open chat, which must be `expectedTitle` (null: a new chat), and waits until the
+ * message is in the transcript. Returns that chat's pin.
+ */
+async function submitPrompt(backend, prompt, expectedTitle) {
+  const assertOpen = (title) => {
+    const ok = expectedTitle ? sameTitle(title, expectedTitle) : !title || /^new chat$/i.test(title);
+    if (!ok) throw new Error(`"${title}" is open instead of "${expectedTitle || 'a new chat'}". Nothing was sent.`);
+  };
+  const before = await getSnapshot(backend);
+  assertOpen(openChatTitle(before.snap, extractSidebarChats(before.nodes)));
+  const input = findInputBox(before.nodes);
+  if (!input) throw new Error('Could not find text entry area in Gemini Desktop.');
+  const count = (nodes) => userTurns(nodes).filter((t) => isPrompt(t.text, prompt)).length;
+  const already = count(before.nodes);
+
+  let seen = await fillAndSubmitPrompt(backend, input, prompt, async () => assertOpen((await readSidebar(backend)).openTitle));
+  const deadline = Date.now() + Number(process.env.GEMINI_CTL_CONFIRM_MS || 20000);
+  while (count(seen.nodes) <= already) {
+    if (Date.now() > deadline) {
+      throw new Error(`Message not confirmed in "${expectedTitle || 'new chat'}": it did not show up in the chat. It may still be in the text box; check before sending again.`);
+    }
+    await sleep(500);
+    seen = await getSnapshot(backend);
+  }
+  return { title: openChatTitle(seen.snap, extractSidebarChats(seen.nodes)), firstMessage: extractFirstUserHeading(seen.nodes) };
+}
+
+/** Every action returns the window as it looked right after, which can save a read. */
+function parseResult(result) {
+  const snap = result?.snapshot || {};
+  return { snap, nodes: parseTree(snap.treeText || '') };
+}
+
+/** Types the prompt and sends it. `assertOpen` runs right before sending. Returns the window right after. */
+async function fillAndSubmitPrompt(backend, input, prompt, assertOpen) {
+  let filled = null;
+  if (input.flags.some((f) => f.toLowerCase() === 'settable')) {
     try {
-      await backend.setValue(currentInput.index, prompt);
-      await sleep(200);
-      filled = true;
+      filled = parseResult(await backend.setValue(input.index, prompt));
     } catch {
-      // Failed setValue can invalidate Orca's snapshot element indices; refresh before clicking.
-      await sleep(200);
-      const refreshed = await getSnapshot(backend, 350);
-      currentInput = findInputBox(refreshed.nodes) || currentInput;
+      // It may have worked anyway, and pasting on top would send the prompt twice in one message.
+      filled = await getSnapshot(backend);
+      const now = findInputBox(filled.nodes);
+      if (!now || !isPrompt(now.label.replace(/^.*?Value:\s*/i, ''), prompt)) {
+        filled = null;
+        input = now || input;
+      }
     }
   }
   if (!filled) {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        await backend.clickElement(currentInput.index);
-        break;
-      } catch (err) {
-        if (attempt === 0 && isStaleElementError(err)) {
-          await sleep(250);
-          const refreshed = await getSnapshot(backend, 350);
-          const nextInput = findInputBox(refreshed.nodes);
-          if (!nextInput) throw err;
-          currentInput = nextInput;
-          continue;
-        }
-        throw err;
-      }
-    }
+    await backend.clickElement(input.index);
     await sleep(200);
-    await backend.pasteText(prompt);
-    await sleep(250);
+    filled = parseResult(await backend.pasteText(prompt));
   }
 
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const afterFill = await getSnapshot(backend, 250);
-    const sendBtn = findSendButton(afterFill.nodes);
+  for (let attempt = 0; ; attempt++) {
+    if (!findSendButton(filled.nodes)) {
+      await sleep(300);
+      filled = await getSnapshot(backend);
+    }
+    await assertOpen();
     try {
-      if (sendBtn) {
-        await backend.clickElement(sendBtn.index);
-      } else {
-        const freshInput = findInputBox(afterFill.nodes);
-        if (freshInput) await backend.clickElement(freshInput.index);
-        await sleep(100);
-        await backend.pressKey('Return');
-      }
-      return;
+      const sendBtn = findSendButton(filled.nodes);
+      if (sendBtn) return parseResult(await backend.clickElement(sendBtn.index));
+      const freshInput = findInputBox(filled.nodes);
+      if (freshInput) await backend.clickElement(freshInput.index);
+      await sleep(100);
+      return parseResult(await backend.pressKey('Return'));
     } catch (err) {
-      if (attempt === 0 && isStaleElementError(err)) {
-        await sleep(250);
-        continue;
-      }
-      throw err;
+      if (attempt > 0 || !isStaleElementError(err)) throw err;
+      filled = await getSnapshot(backend);
     }
   }
 }
@@ -375,243 +502,231 @@ function normalizeForMatch(s) {
   return String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
 }
 
-function syncRegistryWithSidebar(chats, { namespace = 'default', allNamespaces = false } = {}) {
+const inScope = (agent, { namespace, allNamespaces }) => allNamespaces || (agent.namespace || 'default') === namespace;
+const isActive = (agent) => ['running', 'spawning', 'awaiting_approval'].includes(agent.status);
+
+function applyRow(agent, row) {
+  agent.chatTitle = row.title;
+  agent.sidebarIndex = row.index;
+  agent.selected = row.selected;
+  if (row.state === 'in_progress') agent.status = 'running';
+  else if (row.state === 'needs_attention') agent.status = 'awaiting_approval';
+  else if (isActive(agent) || agent.status === 'missing') agent.status = 'completed';
+  agent.updatedAt = new Date().toISOString();
+}
+
+/**
+ * Brings tracked agents up to date with the sidebar. An active agent whose title is not there, or is there
+ * twice, is looked up by opening the unclaimed chats and comparing their first message with its prompt.
+ * If that does not settle it the agent becomes "missing", so nothing stays "running" forever.
+ */
+async function syncAgents(backend, { namespace = 'default', allNamespaces = false, find = isActive } = {}) {
+  const scope = { namespace, allNamespaces };
   const reg = loadRegistry();
-  const now = new Date().toISOString();
-  const claimedIndices = new Set();
-  const matchedAgentKeys = new Set();
+  const { chats, openTitle } = await readSidebar(backend);
+  const rowsOf = (agent) => chats.filter((c) => sameTitle(c.title, agent.chatTitle));
 
-  const targetAgents = reg.agents.filter((a) => allNamespaces || (a.namespace || 'default') === namespace);
-  const allAgents = reg.agents;
+  const lost = [];
+  for (const agent of reg.agents.filter((a) => inScope(a, scope))) {
+    const rows = rowsOf(agent);
+    if (rows.length === 1) applyRow(agent, rows[0]);
+    else if (find(agent)) lost.push(agent);
+  }
 
-  for (const agent of allAgents) {
-    const key = `${agent.namespace || 'default'}/${agent.id}`;
-    let match = null;
-    for (const titleCand of [agent.chatTitle, agent.initialTitle].filter(Boolean)) {
-      if (titleCand.startsWith('(pending:')) continue;
-      const q = titleCand.toLowerCase();
-      match = chats.find((c) => !claimedIndices.has(c.index) && c.title.toLowerCase() === q) || null;
-      if (match) break;
+  if (lost.length > 0) {
+    const claimed = new Set(reg.agents.filter((a) => !lost.includes(a) && rowsOf(a).length === 1).map((a) => normalizeForMatch(a.chatTitle)));
+    const couldBe = (agent, row) =>
+      sameTitle(row.title, agent.chatTitle) || !(agent.preExistingTitles || []).some((t) => sameTitle(t, row.title));
+    const candidates = chats
+      .filter((c) => !claimed.has(normalizeForMatch(c.title)) && lost.some((a) => couldBe(a, c)))
+      .slice(0, 8);
+    const found = new Map(lost.map((a) => [a, []]));
+    for (const row of candidates) {
+      try {
+        await openRow(backend, row);
+        const first = extractFirstUserHeading((await getSnapshot(backend)).nodes);
+        for (const agent of lost) {
+          if (first && agent.promptPreview && isPrompt(first, agent.promptPreview)) found.get(agent).push(row);
+        }
+      } catch {}
     }
-    if (match) {
-      claimedIndices.add(match.index);
-      matchedAgentKeys.add(key);
-      if (allNamespaces || (agent.namespace || 'default') === namespace) {
-        agent.chatTitle = match.title;
-        agent.sidebarIndex = match.index;
-        agent.selected = match.selected;
-        agent.status = match.inProgress ? 'running' : (agent.status === 'running' || agent.status === 'spawning' || agent.status === 'missing' ? 'completed' : agent.status);
-        agent.updatedAt = now;
+    for (const [agent, rows] of found) {
+      if (rows.length === 1) applyRow(agent, rows[0]);
+      else if (isActive(agent)) {
+        agent.status = 'missing';
+        agent.lastError = rows.length ? 'Several chats start with this prompt.' : 'Its chat is not in the sidebar.';
+        agent.updatedAt = new Date().toISOString();
       }
     }
-  }
-
-  for (const agent of targetAgents) {
-    const key = `${agent.namespace || 'default'}/${agent.id}`;
-    if (matchedAgentKeys.has(key)) continue;
-    const preSet = new Set((agent.preExistingTitles || []).map((t) => t.toLowerCase()));
-    let match = null;
-    if (agent.sidebarIndex != null) {
-      const byIdx = chats.find((c) => c.index === agent.sidebarIndex && !claimedIndices.has(c.index)) || null;
-      if (byIdx && !preSet.has(byIdx.title.toLowerCase())) {
-        match = byIdx;
-      }
-    }
-    if (match) {
-      claimedIndices.add(match.index);
-      matchedAgentKeys.add(key);
-      agent.chatTitle = match.title;
-      agent.sidebarIndex = match.index;
-      agent.selected = match.selected;
-      agent.status = match.inProgress ? 'running' : (agent.status === 'running' || agent.status === 'spawning' || agent.status === 'missing' ? 'completed' : agent.status);
-      agent.updatedAt = now;
-    }
-  }
-
-  const unmatched = targetAgents.filter((a) => !matchedAgentKeys.has(`${a.namespace || 'default'}/${a.id}`));
-  if (unmatched.length === 1) {
-    const agent = unmatched[0];
-    const preSet = new Set((agent.preExistingTitles || []).map((t) => t.toLowerCase()));
-    const unownedNew = chats.filter((c) => !claimedIndices.has(c.index) && !preSet.has(c.title.toLowerCase()));
-    if (unownedNew.length === 1) {
-      const match = unownedNew[0];
-      claimedIndices.add(match.index);
-      matchedAgentKeys.add(`${agent.namespace || 'default'}/${agent.id}`);
-      agent.chatTitle = match.title;
-      agent.sidebarIndex = match.index;
-      agent.selected = match.selected;
-      agent.status = match.inProgress ? 'running' : 'completed';
-      agent.updatedAt = now;
-    }
-  }
-
-  const stillMissing = [];
-  for (const agent of targetAgents) {
-    const key = `${agent.namespace || 'default'}/${agent.id}`;
-    if (!matchedAgentKeys.has(key)) {
-      if (agent.status === 'running' || agent.status === 'spawning') agent.status = 'missing';
-      stillMissing.push(agent);
-    }
+    if (candidates.length > 0) await returnTo(backend, openTitle);
   }
 
   saveRegistry(reg);
-  return {
-    agents: allNamespaces ? reg.agents : reg.agents.filter((a) => (a.namespace || 'default') === namespace),
-    missingAgents: stillMissing,
-    claimedIndices,
-  };
+  return reg.agents.filter((a) => inScope(a, scope));
 }
 
-async function healMissingAgents(backend, { namespace = 'default', allNamespaces = false } = {}) {
-  const { nodes } = await getSnapshot(backend, 350);
-  const chats = extractSidebarChats(nodes);
-  const syncRes = syncRegistryWithSidebar(chats, { namespace, allNamespaces });
-  if (syncRes.missingAgents.length === 0) return syncRes.agents;
-
-  const prevSelected = chats.find((c) => c.selected)?.title || null;
-  const reg = loadRegistry();
-  const missingKeys = new Set(syncRes.missingAgents.map((a) => `${a.namespace || 'default'}/${a.id}`));
-  const targets = reg.agents.filter((a) => missingKeys.has(`${a.namespace || 'default'}/${a.id}`));
-
-  const candidates = chats
-    .slice(0, 12)
-    .filter((c) => !syncRes.claimedIndices.has(c.index));
-
-  for (const cand of candidates) {
-    if (targets.every((t) => t._healed)) break;
-    const remaining = targets.filter((t) => !t._healed);
-    if (remaining.every((t) => (t.preExistingTitles || []).some((p) => p.toLowerCase() === cand.title.toLowerCase()))) {
+/** Opens a tracked agent's chat and reports what it shows. Runs under the UI lock. */
+async function inspectAgent(backend, agent, { maxRetries }) {
+  const pin = { title: agent.chatTitle, firstMessage: agent.promptPreview || null };
+  let retries = agent.retryCount || 0;
+  let mismatches = 0;
+  for (let attempt = 0; attempt < 10; attempt++) {
+    if (attempt > 0) await sleep(700);
+    const seen = await openPinned(backend, pin);
+    if (!seen) continue;
+    const first = extractFirstUserHeading(seen.nodes);
+    if (first && agent.promptPreview && !isPrompt(first, agent.promptPreview)) {
+      if (++mismatches < 3) continue;
+      throw new Error(`"${pin.title}" does not start with the prompt of agent "${agent.id}".`);
+    }
+    const base = { pin, row: seen.row, retryCount: retries, lastError: null, reply: null };
+    const approval = detectApprovalPrompt(seen.nodes);
+    if (approval.pending) return { ...base, status: 'awaiting_approval', approval };
+    const error = detectSessionError(seen.nodes);
+    if (error.hasError) {
+      if (retries >= maxRetries || !error.retryButton) return { ...base, status: 'failed', lastError: error.message };
+      retries += 1;
+      await backend.clickElement(error.retryButton.index);
+      await sleep(1500 * retries);
       continue;
     }
-    try {
-      await backend.clickElement(cand.index);
-      await sleep(500);
-      const snap = await getSnapshot(backend, 350);
-      const userHeading = normalizeForMatch(extractFirstUserHeading(snap.nodes));
-      if (!userHeading) continue;
-      for (const t of remaining) {
-        const preview = normalizeForMatch(t.promptPreview);
-        if (preview && (userHeading.includes(preview.slice(0, 35)) || preview.includes(userHeading.slice(0, 35)))) {
-          t.chatTitle = cand.title;
-          t.sidebarIndex = cand.index;
-          t.status = cand.inProgress || isGenerating(snap.nodes) ? 'running' : 'completed';
-          t.updatedAt = new Date().toISOString();
-          t._healed = true;
-          break;
-        }
-      }
-    } catch {}
+    if (seen.row?.state === 'needs_attention') return { ...base, status: 'awaiting_approval', approval };
+    const reply = answerTo(seen.nodes);
+    if (isBusy(seen)) return { ...base, status: 'running', reply };
+    if (reply) return { ...base, status: 'completed', reply };
   }
-
-  for (const t of targets) delete t._healed;
-  saveRegistry(reg);
-
-  if (prevSelected) {
-    try { await switchToChatTitle(backend, prevSelected); } catch {}
-  }
-
-  return allNamespaces ? reg.agents : reg.agents.filter((a) => (a.namespace || 'default') === namespace);
+  return { pin, row: null, retryCount: retries, lastError: 'No answer found in the chat.', reply: null, status: 'failed' };
 }
 
-async function handleApprovalGate(backend, snap, approval, { notify = false, tgConfirm = false, topic = 'Reports & General' } = {}) {
-  if (tgConfirm) {
-    const res = await requestTelegramConfirmation({
-      windowTitle: snap.window?.title || 'Gemini',
-      buttons: approval.buttons,
-      topic,
-    });
-    if (res.decision === 'approve' && approval.buttons[0]) {
-      return withUiLock('tg-confirm-click', async () => {
-        const fresh = await getSnapshot(backend, 300);
-        const freshApproval = detectApprovalPrompt(fresh.nodes);
-        const target = freshApproval.buttons[0];
-        if (target) {
-          await backend.clickElement(target.index);
-          await sleep(500);
-          return { resolved: true, decision: 'approve', reqId: res.reqId };
-        }
-        return { resolved: false, decision: 'button_gone', reqId: res.reqId };
-      });
-    }
-    return { resolved: false, decision: res.decision, reqId: res.reqId };
-  }
-  const notified = notify ? notifyApproval(snap.window?.title || 'Gemini', approval.buttons, topic) : false;
-  return { resolved: false, decision: 'pending', notified };
+function isBusy({ nodes, row }) {
+  return isGenerating(nodes) || row?.state === 'in_progress';
 }
 
+/** The answer to the last message, or null while there is none yet. */
+function answerTo(nodes) {
+  const last = extractConversationTurns(nodes).at(-1);
+  return last?.role === 'assistant' ? last.text : null;
+}
+
+/** Clicks the approving button, but only if the pinned chat still asks for exactly this request. Runs under the UI lock. */
+async function clickApproval(backend, pin, requestId) {
+  const seen = await openPinned(backend, pin);
+  if (!seen) return { clicked: null, status: 'chat_not_open' };
+  const approval = detectApprovalPrompt(seen.nodes);
+  if (!approval.pending) return { clicked: null, status: 'no_approval_pending' };
+  if (requestId && approval.id !== requestId) return { clicked: null, status: 'request_changed' };
+  const clicked = pickApproveButton(approval.buttons);
+  await backend.clickElement(clicked.index);
+  await sleep(600);
+  return { clicked, status: 'approved' };
+}
+
+/** Asks the owner on Telegram, without holding the UI lock, then clicks what they were shown. */
+async function confirmOnTelegram(backend, pin, approval, topic) {
+  const res = await requestTelegramConfirmation({
+    chatTitle: pin.title,
+    button: pickApproveButton(approval.buttons).label,
+    contextText: approval.context,
+    topic,
+  });
+  if (res.decision !== 'approve') return { ...res, clicked: null };
+  return withUiLock('tg-confirm-click', async () => {
+    const { openTitle } = await readSidebar(backend);
+    const { clicked, status } = await clickApproval(backend, pin, approval.id);
+    if (!sameTitle(openTitle, pin.title)) await returnTo(backend, openTitle);
+    return { ...res, decision: clicked ? 'approve' : status, clicked };
+  });
+}
+
+const FULL_READ_EVERY_MS = 30000;
+
+/** Waits for the pinned chat to finish. The user may open other chats meanwhile. */
 async function waitUntilDone(
   backend,
+  pin,
   { timeoutMs = 120000, pollMs = 1500, notify = false, tgConfirm = false, notifyDone: shouldNotifyDone = false, topic = 'Reports & General', maxRetries = 2 } = {}
 ) {
   const deadline = Date.now() + timeoutMs;
-  let sawGenerating = false;
   let retries = 0;
+  let nextFullRead = 0;
+  let idleSince = null;
+  let notFound = 0;
+  const result = (status, extra = {}) => ({ status, chatTitle: pin.title, windowTitle: `Gemini — ${pin.title}`, retries, ...extra });
+
+  const look = async () => {
+    const { chats, openTitle } = await readSidebar(backend);
+    const rows = chats.filter((c) => sameTitle(c.title, pin.title));
+    const isOpen = sameTitle(openTitle, pin.title);
+    // The sidebar is cheap to read and shows when a task is done, so leave the transcript alone until then.
+    if (rows.length === 1 && rows[0].state === 'in_progress' && !(isOpen && Date.now() >= nextFullRead)) return { busy: true };
+    if (rows.length === 1 && rows[0].state === 'needs_attention' && !isOpen && !tgConfirm) {
+      return { approval: { pending: true, id: null, context: '', buttons: [], denyButtons: [] } };
+    }
+    const seen = await openPinned(backend, pin);
+    try {
+      if (!seen) {
+        if (rows.length === 0 && ++notFound >= 5) throw new Error(`"${pin.title}" is no longer in the sidebar.`);
+        return { busy: true };
+      }
+      notFound = 0;
+      nextFullRead = Date.now() + FULL_READ_EVERY_MS;
+      const approval = detectApprovalPrompt(seen.nodes);
+      if (approval.pending || seen.row?.state === 'needs_attention') return { approval, question: detectInteractiveQuestion(seen.nodes) };
+      const error = detectSessionError(seen.nodes);
+      if (error.hasError) {
+        if (retries >= maxRetries || !error.retryButton) return { error };
+        retries += 1;
+        await backend.clickElement(error.retryButton.index);
+        return { retried: true };
+      }
+      return { busy: isBusy(seen), reply: answerTo(seen.nodes) };
+    } finally {
+      if (!isOpen && !sameTitle(openTitle, pin.title)) await returnTo(backend, openTitle);
+    }
+  };
 
   while (Date.now() < deadline) {
-    const { snap, nodes } = await getSnapshot(backend, 350);
-
-    const approval = detectApprovalPrompt(nodes);
-    if (approval.pending) {
-      const gate = await handleApprovalGate(backend, snap, approval, { notify, tgConfirm, topic });
-      if (gate.resolved) continue;
-      return {
-        status: 'awaiting_approval',
-        windowTitle: snap.window?.title || '',
-        approval,
-        retries,
-        ...gate,
-      };
-    }
-
-    const sessionErr = detectSessionError(nodes);
-    if (sessionErr.hasError) {
-      if (retries < maxRetries && sessionErr.retryButton) {
-        retries += 1;
-        await withUiLock(`auto-retry:${retries}`, async () => {
-          const fresh = await getSnapshot(backend, 350);
-          const freshErr = detectSessionError(fresh.nodes);
-          if (freshErr.retryButton) {
-            await backend.clickElement(freshErr.retryButton.index);
-          }
-        });
-        sawGenerating = false;
-        await sleep(1500 * retries);
-        continue;
+    const seen = await withUiLock('wait', look);
+    if (seen.approval) {
+      const { approval, question } = seen;
+      if (tgConfirm && approval.pending && approval.buttons.length) {
+        const gate = await confirmOnTelegram(backend, pin, approval, topic);
+        if (gate.clicked) continue;
+        return result('awaiting_approval', { approval, ...gate });
       }
-      const notified = notify ? notifyError(snap.window?.title || 'Gemini', sessionErr.message || 'Session failed', retries, topic) : false;
-      return {
-        status: 'failed',
-        windowTitle: snap.window?.title || '',
-        retries,
-        sessionError: sessionErr,
-        notified,
-      };
+      const notified = notify ? notifyApproval(pin.title, approval, topic) : false;
+      return result('awaiting_approval', { approval, ...(question?.pending ? { question } : {}), decision: 'pending', notified });
     }
-
-    const busy = isGenerating(nodes);
-    if (busy) {
-      sawGenerating = true;
-    } else if (sawGenerating || Date.now() > deadline - timeoutMs + 3000) {
-      const reply = extractLastReply(nodes);
-      const winTitle = snap.window?.title || 'Gemini';
-      const notifiedDone = shouldNotifyDone
-        ? notifyDone(`Gemini Desktop selesai di "${winTitle}".`, topic)
-        : false;
-      return {
-        status: 'completed',
-        windowTitle: winTitle,
-        retries,
-        notifiedDone,
-        reply: reply ? reply.text : null,
-      };
+    if (seen.error) {
+      const notified = notify ? notifyError(pin.title, seen.error.message || 'Session failed', retries, topic) : false;
+      return result('failed', { sessionError: seen.error, notified });
+    }
+    if (seen.retried) {
+      await sleep(1500 * retries);
+      continue;
+    }
+    if (seen.busy) {
+      idleSince = null;
+    } else {
+      idleSince ??= Date.now();
+      // An answer can be an image or a file with no text to read; do not wait for one forever.
+      if (seen.reply || Date.now() - idleSince > 20000) {
+        // Callers use the title to come back to this chat, so give Gemini a moment to name it.
+        for (let i = 0; i < 8 && /^new chat$/i.test(pin.title); i++) {
+          await sleep(1000);
+          await withUiLock('wait', () => readPinned(backend, pin));
+        }
+        const notifiedDone = shouldNotifyDone ? notifyDone(`Gemini Desktop selesai di "${pin.title}".`, topic) : false;
+        return result('completed', { notifiedDone, reply: seen.reply });
+      }
     }
     await sleep(pollMs);
   }
 
   const notifiedDone = shouldNotifyDone
-    ? notifyDone(`Gemini Desktop wait timeout setelah ${Math.round(timeoutMs / 1000)}s.`, topic)
+    ? notifyDone(`Gemini Desktop wait timeout di "${pin.title}" setelah ${Math.round(timeoutMs / 1000)}s.`, topic)
     : false;
-  return { status: 'timeout', retries, notifiedDone };
+  return result('timeout', { notifiedDone });
 }
 
 async function main() {
@@ -633,10 +748,11 @@ Diagnostics & Single-Chat Commands:
   gemini-desktop-ctl list-chats [--json]
   gemini-desktop-ctl switch-chat "<query>" [--json]
   gemini-desktop-ctl new-chat [--json]
-  gemini-desktop-ctl send "<prompt>" [--new-chat] [--model <name>] [--wait] [--timeout <ms>] [--notify-approval | --tg-confirm] [--notify-done] [--topic "<name>"] [--max-retries <n> | --no-auto-retry] [--json]
-  gemini-desktop-ctl wait [--timeout <ms>] [--notify-approval | --tg-confirm] [--notify-done] [--topic "<name>"] [--max-retries <n> | --no-auto-retry] [--json]
+  gemini-desktop-ctl send "<prompt>" [--to "<title>" | --new-chat] [--model <name>] [--wait] [--timeout <ms>] [--notify-approval | --tg-confirm] [--notify-done] [--topic "<name>"] [--max-retries <n> | --no-auto-retry] [--json]
+  gemini-desktop-ctl wait ["<title>"] [--timeout <ms>] [--notify-approval | --tg-confirm] [--notify-done] [--topic "<name>"] [--max-retries <n> | --no-auto-retry] [--json]
   gemini-desktop-ctl read-reply [--json]
   gemini-desktop-ctl retry [--json]
+  gemini-desktop-ctl approve ["<title>"] [--yes [--request <id>] | --tg-confirm] [--return-to "<title>" | --return-to-prev] [--json]
 
 Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Isolation + Self-Healing Tracker):
   gemini-desktop-ctl spawn [--namespace <ns>] [--name <id>] [--model <name>] "<prompt>" [--return-to-prev] [--json]
@@ -648,7 +764,20 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
     process.exit(0);
   }
 
-  const backend = createBackend(flags);
+  const backend = createBackend(flags, command);
+
+  const finishWait = async (pin) => {
+    const res = await waitUntilDone(backend, pin, {
+      timeoutMs: flags.timeout ? Number(flags.timeout) : 120000,
+      notify: Boolean(flags['notify-approval']),
+      tgConfirm: Boolean(flags['tg-confirm']),
+      notifyDone: Boolean(flags['notify-done']),
+      topic: notifyTopic,
+      maxRetries,
+    });
+    out({ ok: res.status === 'completed', ...res }, asJson);
+    if (res.status !== 'completed') process.exit({ awaiting_approval: 2, failed: 3, timeout: 124 }[res.status]);
+  };
 
   if (command === 'doctor') {
     const warnings = [];
@@ -691,7 +820,7 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
     let probe = null;
     const t1 = Date.now();
     try {
-      const { snap, nodes } = await getSnapshot(backend, 250);
+      const { snap, nodes } = await getSnapshot(backend);
       probe = {
         ok: true,
         latencyMs: Date.now() - t1,
@@ -725,7 +854,7 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
   }
 
   if (command === 'status') {
-    const { snap, nodes } = await getSnapshot(backend, 350);
+    const { snap, nodes } = await getSnapshot(backend);
     const chats = extractSidebarChats(nodes);
     const activeChat = chats.find((c) => c.selected) || null;
     const approval = detectApprovalPrompt(nodes);
@@ -746,6 +875,7 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
       generating: isGenerating(nodes),
       approvalPending: approval.pending,
       approvalButtons: approval.buttons,
+      approvalRequest: approval.pending ? { id: approval.id, context: approval.context } : null,
       sessionError: detectSessionError(nodes),
       elementCount: snap.elementCount,
       hasInputBox: Boolean(findInputBox(nodes)),
@@ -761,7 +891,7 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
 
   if (command === 'retry') {
     const res = await withUiLock('retry', async ({ waitedMs }) => {
-      const { snap, nodes } = await getSnapshot(backend, 350);
+      const { snap, nodes } = await getSnapshot(backend);
       const err = detectSessionError(nodes);
       if (!err.retryButton) {
         return { ok: false, action: 'retry', error: 'No "Try again" button detected.', sessionError: err, windowTitle: snap.window?.title || '', waitedMs };
@@ -776,85 +906,35 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
   }
 
   if (command === 'approve') {
-    const chatQuery = flags.chat && typeof flags.chat === 'string' ? flags.chat : (args.join(' ').trim() || null);
-    const tgConfirm = Boolean(flags['tg-confirm']);
-    const directYes = Boolean(flags.yes);
-    const returnTo = flags['return-to'] || null;
+    const chatQuery = typeof flags.chat === 'string' ? flags.chat : (args.join(' ').trim() || null);
+    let userChat = null;
+    let pin = null;
 
-    const res = await withUiLock(`approve:${chatQuery || 'active'}`, async ({ waitedMs }) => {
-      let prevChat = null;
-      if (chatQuery) {
-        const before = await getSnapshot(backend, 350);
-        prevChat = extractSidebarChats(before.nodes).find((c) => c.selected)?.title || null;
-        await switchToChatTitle(backend, chatQuery);
+    const seen = await withUiLock(`approve:${chatQuery || 'active'}`, async ({ waitedMs }) => {
+      userChat = (await readSidebar(backend)).openTitle;
+      pin = await pinChat(backend, chatQuery);
+      if (flags.yes) {
+        const { clicked, status } = await clickApproval(backend, pin, flags.request);
+        return { ok: Boolean(clicked), action: 'approve', ...(clicked ? { decision: 'approve' } : {}), status, clicked, waitedMs };
       }
-
-      const { snap, nodes } = await getSnapshot(backend, 350);
-      const approval = detectApprovalPrompt(nodes);
-      const windowTitle = snap.window?.title || '';
-
-      if (!approval.pending) {
-        if (returnTo || (flags['return-to-prev'] && prevChat)) {
-          try { await switchToChatTitle(backend, returnTo || prevChat); } catch {}
-        }
-        return { ok: false, action: 'approve', status: 'no_approval_pending', windowTitle, waitedMs };
-      }
-
-      if (directYes) {
-        let clicked = null;
-        for (let attempt = 0; attempt < 2; attempt++) {
-          const cur = attempt === 0 ? { nodes } : await getSnapshot(backend, 350);
-          const curAp = detectApprovalPrompt(cur.nodes);
-          const target = curAp.buttons[0];
-          if (!target) break;
-          try {
-            await backend.clickElement(target.index);
-            await sleep(600);
-            clicked = target;
-            break;
-          } catch (err) {
-            if (attempt === 0 && isStaleElementError(err)) {
-              await sleep(250);
-              continue;
-            }
-            throw err;
-          }
-        }
-        if (returnTo || (flags['return-to-prev'] && prevChat)) {
-          try { await switchToChatTitle(backend, returnTo || prevChat); } catch {}
-        }
-        return { ok: Boolean(clicked), action: 'approve', decision: 'approve', clicked, windowTitle, waitedMs };
-      }
-
-      if (tgConfirm) {
-        const gate = await requestTelegramConfirmation({
-          windowTitle,
-          buttons: approval.buttons,
-          topic: notifyTopic,
-        });
-        let clicked = null;
-        if (gate.decision === 'approve') {
-          const fresh = await getSnapshot(backend, 350);
-          const freshAp = detectApprovalPrompt(fresh.nodes);
-          if (freshAp.buttons[0]) {
-            await backend.clickElement(freshAp.buttons[0].index);
-            await sleep(600);
-            clicked = freshAp.buttons[0];
-          }
-        }
-        if (returnTo || (flags['return-to-prev'] && prevChat)) {
-          try { await switchToChatTitle(backend, returnTo || prevChat); } catch {}
-        }
-        return { ok: gate.decision === 'approve' && Boolean(clicked), action: 'approve', ...gate, clicked, windowTitle, waitedMs };
-      }
-
-      if (returnTo || (flags['return-to-prev'] && prevChat)) {
-        try { await switchToChatTitle(backend, returnTo || prevChat); } catch {}
-      }
-      return { ok: true, action: 'approve', status: 'awaiting_confirmation', buttons: approval.buttons, windowTitle, waitedMs };
+      const chat = await openPinned(backend, pin);
+      const approval = chat && detectApprovalPrompt(chat.nodes);
+      if (!approval?.pending) return { ok: false, action: 'approve', status: chat ? 'no_approval_pending' : 'chat_not_open', waitedMs };
+      return { ok: true, action: 'approve', status: 'awaiting_confirmation', approval, waitedMs };
     });
 
-    out(res, asJson);
+    const { approval, ...res } = seen;
+    if (approval && flags['tg-confirm']) {
+      const gate = await confirmOnTelegram(backend, pin, approval, notifyTopic);
+      Object.assign(res, gate, { ok: Boolean(gate.clicked), status: gate.clicked ? 'approved' : gate.decision });
+    } else if (approval) {
+      Object.assign(res, { buttons: approval.buttons, context: approval.context, request: approval.id });
+    }
+
+    const back = flags['return-to'] || (flags['return-to-prev'] && userChat);
+    if (back) await withUiLock('approve-return', () => returnTo(backend, back));
+
+    out({ ...res, chatTitle: pin.title, windowTitle: `Gemini — ${pin.title}` }, asJson);
     if (!res.ok) process.exit(1);
     return;
   }
@@ -887,14 +967,13 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
   }
 
   if (command === 'list-chats') {
-    const { nodes } = await getSnapshot(backend, 350);
-    const chats = extractSidebarChats(nodes);
+    const { chats } = await withUiLock('list-chats', () => readSidebar(backend));
     if (asJson) {
       out({ ok: true, count: chats.length, chats }, true);
     } else {
       for (const c of chats) {
         const mark = c.selected ? '*' : ' ';
-        const state = c.inProgress ? ' [In progress]' : '';
+        const state = c.state ? ` [${c.state.replace('_', ' ')}]` : '';
         console.log(`${mark} [#${c.index}] ${c.title}${state}`);
       }
     }
@@ -905,11 +984,11 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
     const query = args.join(' ').trim();
     if (!query) throw new Error('Usage: gemini-desktop-ctl switch-chat "<query>"');
     const result = await withUiLock(`switch-chat:${query}`, async ({ waitedMs }) => {
-      const match = await switchToChatTitle(backend, query);
+      const match = await switchToChat(backend, query);
       const outObj = { ok: true, switchedTo: match.title, elementIndex: match.index, waitedMs };
       if (flags['with-history']) {
         await sleep(300);
-        const { snap, nodes } = await getSnapshot(backend, 350);
+        const { snap, nodes } = await getSnapshot(backend);
         const chats = extractSidebarChats(nodes);
         const modelBtn = findModelButton(nodes);
         outObj.windowTitle = snap.window?.title || '';
@@ -928,13 +1007,8 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
 
   if (command === 'new-chat') {
     const result = await withUiLock('new-chat', async ({ waitedMs }) => {
-      const { nodes } = await getSnapshot(backend, 350);
-      const btn = findNewChatButton(nodes);
-      if (!btn) throw new Error('Could not find "New chat" button in Gemini Desktop.');
-      await backend.clickElement(btn.index);
-      await sleep(500);
-      const modeRes = await ensureNewChatMode(backend, flags.chat ? 'chat' : 'task');
-      return { ok: true, action: 'new-chat', mode: modeRes.mode, modeChanged: modeRes.changed, clickedElement: btn.index, waitedMs };
+      const res = await openNewChat(backend, flags.chat ? 'chat' : 'task');
+      return { ok: true, action: 'new-chat', mode: res.mode, modeChanged: res.changed, clickedElement: res.clickedElement, waitedMs };
     });
     out(result, asJson);
     return;
@@ -964,54 +1038,31 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
     if (!prompt) throw new Error('Usage: gemini-desktop-ctl spawn [--namespace <ns>] [--name <id>] [--model <name>] "<prompt>"');
 
     const result = await withUiLock(`spawn:${namespace}:${flags.name || 'auto'}`, async ({ waitedMs }) => {
-      const before = await getSnapshot(backend, 350);
-      const beforeChats = extractSidebarChats(before.nodes);
-      const prevChat = beforeChats.find((c) => c.selected)?.title || null;
-      const preExistingTitles = beforeChats.slice(0, 25).map((c) => c.title);
-      const beforeTitleSet = new Set(beforeChats.map((c) => c.title));
-      const beforeIndexSet = new Set(beforeChats.map((c) => c.index));
-
       const existing = listAgents({ namespace });
-      const id = flags.name || `sub-${existing.length + 1}`;
+      let n = existing.length + 1;
+      while (existing.some((a) => a.id === `sub-${n}`)) n++;
+      const id = flags.name || `sub-${n}`;
 
-      const newBtn = findNewChatButton(before.nodes);
-      if (!newBtn) throw new Error('Could not find "New chat" button in Gemini Desktop.');
-      await backend.clickElement(newBtn.index);
-      await sleep(600);
-      await ensureNewChatMode(backend, flags.chat ? 'chat' : 'task');
+      const { chats: beforeChats, openTitle: prevChat } = await readSidebar(backend);
+      const countTitle = (chats, title) => chats.filter((c) => sameTitle(c.title, title)).length;
 
-      let modelUsed = null;
-      if (flags.model) {
-        const mRes = await setModelInternal(backend, flags.model);
-        modelUsed = mRes.currentModel;
-      } else {
-        const freshM = findModelButton((await getSnapshot(backend, 250)).nodes);
-        modelUsed = freshM?.currentModel || null;
-      }
+      await openNewChat(backend, flags.chat ? 'chat' : 'task');
+      const modelUsed = flags.model
+        ? (await setModelInternal(backend, flags.model)).currentModel
+        : findModelButton((await getSnapshot(backend)).nodes)?.currentModel || null;
+      let { title } = await submitPrompt(backend, prompt, null);
 
-      const fresh = await getSnapshot(backend, 350);
-      const input = findInputBox(fresh.nodes);
-      if (!input) throw new Error('Could not find text entry area after clicking New chat.');
-      await fillAndSubmitPrompt(backend, input, prompt);
-
-      let resolvedTitle = null;
-      let resolvedIndex = null;
-      let resolvedInProgress = true;
-      const titleDeadline = Date.now() + 8000;
+      // The message is in the new chat. Gemini names it a little later; without a name the next sync finds it by prompt.
+      let row = null;
+      const titleDeadline = Date.now() + 20000;
       while (Date.now() < titleDeadline) {
+        const cur = await readSidebar(backend);
+        const isNew = cur.openTitle && !/^new chat$/i.test(cur.openTitle) &&
+          (countTitle(cur.chats, cur.openTitle) || 1) > countTitle(beforeChats, cur.openTitle);
+        title = isNew ? cur.openTitle : null;
+        row = cur.chats.find((c) => c.selected) || null;
+        if (title) break;
         await sleep(800);
-        const cur = await getSnapshot(backend, 350);
-        const curChats = extractSidebarChats(cur.nodes);
-        const brandNewByTitle = curChats.find((c) => !beforeTitleSet.has(c.title));
-        const brandNewByIdx = curChats.find((c) => !beforeIndexSet.has(c.index));
-        const selected = curChats.find((c) => c.selected && !beforeTitleSet.has(c.title));
-        const candidate = brandNewByTitle || selected || brandNewByIdx;
-        if (candidate && candidate.title && !/^new chat$/i.test(candidate.title)) {
-          resolvedTitle = candidate.title;
-          resolvedIndex = candidate.index;
-          resolvedInProgress = candidate.inProgress || isGenerating(cur.nodes);
-          break;
-        }
       }
 
       const record = upsertAgent(
@@ -1019,23 +1070,20 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
           id,
           namespace,
           model: modelUsed,
-          sidebarIndex: resolvedIndex,
-          initialTitle: resolvedTitle,
-          chatTitle: resolvedTitle || `(pending:${id})`,
-          preExistingTitles,
-          promptPreview: prompt.slice(0, 140),
-          status: resolvedInProgress ? 'running' : 'completed',
+          sidebarIndex: title ? row?.index ?? null : null,
+          initialTitle: title,
+          chatTitle: title || `(pending:${id})`,
+          preExistingTitles: beforeChats.map((c) => c.title),
+          promptPreview: prompt.slice(0, 400),
+          status: 'running',
           reply: null,
+          retryCount: 0,
+          lastError: null,
         },
         { namespace }
       );
 
-      if (flags['return-to-prev'] && prevChat) {
-        try {
-          await switchToChatTitle(backend, prevChat);
-        } catch {}
-      }
-
+      if (flags['return-to-prev']) await returnTo(backend, prevChat);
       return { ok: true, agent: record, waitedMs, returnedTo: flags['return-to-prev'] ? prevChat : null };
     });
 
@@ -1047,7 +1095,7 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
     let agents;
     if (flags.sync) {
       agents = await withUiLock(`sync:${namespace}`, async () =>
-        healMissingAgents(backend, { namespace, allNamespaces })
+        syncAgents(backend, { namespace, allNamespaces })
       );
     } else {
       agents = listAgents({ namespace, allNamespaces });
@@ -1076,130 +1124,81 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
     const timeoutMs = flags.timeout ? Number(flags.timeout) : 120000;
     const deadline = Date.now() + timeoutMs;
 
-    while (Date.now() < deadline) {
-      const agents = await withUiLock(`poll-sync:${namespace}`, async () =>
-        healMissingAgents(backend, { namespace })
-      );
+    const inspect = Boolean(flags.read || flags['notify-approval'] || flags['tg-confirm']);
+    const refused = new Set();
+    let tracked = [];
 
-      const tracked = targetId ? agents.filter((a) => a.id === targetId) : agents;
+    /** Opens one settled agent's chat, handles its approval, and stores the outcome. */
+    const settle = async (agent) => {
+      const seen = await withUiLock(`poll-inspect:${namespace}:${agent.id}`, async () => {
+        const { openTitle } = await readSidebar(backend);
+        let found;
+        try {
+          found = await inspectAgent(backend, agent, { maxRetries });
+        } catch (e) {
+          found = { status: 'failed', lastError: e.message, reply: null };
+        }
+        await returnTo(backend, openTitle);
+        return found;
+      });
+      const { approval, pin } = seen;
+      if (seen.status === 'awaiting_approval') {
+        if (flags['tg-confirm'] && approval.pending && !refused.has(agent.id)) {
+          const gate = await confirmOnTelegram(backend, pin, approval, notifyTopic);
+          if (gate.clicked) seen.status = 'running';
+          else refused.add(agent.id);
+        } else if (flags['notify-approval']) notifyApproval(pin.title, approval, notifyTopic);
+      }
+      const { status, lastError, reply, retryCount = agent.retryCount || 0 } = seen;
+      return withUiLock('poll-store', async () =>
+        upsertAgent({ id: agent.id, namespace, chatTitle: pin?.title || agent.chatTitle, status, lastError, reply, retryCount }, { namespace })
+      );
+    };
+
+    let timedOut = true;
+    while (Date.now() < deadline) {
+      const agents = await withUiLock(`poll-sync:${namespace}`, async () => syncAgents(backend, { namespace }));
+      tracked = targetId ? agents.filter((a) => a.id === targetId) : agents;
       if (tracked.length === 0) {
         throw new Error(targetId ? `Tracked agent "${namespace}/${targetId}" not found.` : `No tracked agents in namespace "${namespace}".`);
       }
 
-      const stillRunning = tracked.filter((a) => a.status === 'running' || a.status === 'spawning');
-      if (stillRunning.length === 0) {
-        let anyReopened = false;
-        let anyAwaitingApproval = false;
-        const shouldInspect = Boolean(flags.read || flags['notify-approval'] || flags['tg-confirm']);
-        if (shouldInspect) {
-          for (const a of tracked) {
-            if (a.sidebarIndex != null || (a.chatTitle && !a.chatTitle.startsWith('(pending:'))) {
-              try {
-                let matched = null;
-                let reply = null;
-                let retries = a.retryCount || 0;
-                let finalStatus = 'completed';
-                let lastError = null;
-                let pendingApproval = null;
-
-                await withUiLock(`poll-inspect:${namespace}:${a.id}`, async () => {
-                  matched = await switchToChatTitle(backend, a.chatTitle, a.sidebarIndex);
-                  for (let attempt = 0; attempt < 12; attempt++) {
-                    const snapRes = await getSnapshot(backend, 350);
-                    const approval = detectApprovalPrompt(snapRes.nodes);
-                    if (approval.pending) {
-                      pendingApproval = { snap: snapRes.snap, approval };
-                      finalStatus = 'awaiting_approval';
-                      break;
-                    }
-                    const sErr = detectSessionError(snapRes.nodes);
-                    if (sErr.hasError) {
-                      if (retries < maxRetries && sErr.retryButton) {
-                        retries += 1;
-                        await backend.clickElement(sErr.retryButton.index);
-                        await sleep(1500 * retries);
-                        continue;
-                      }
-                      finalStatus = 'failed';
-                      lastError = sErr.message || 'Session ended unexpectedly';
-                      break;
-                    }
-                    reply = extractLastReply(snapRes.nodes);
-                    if (reply && !isGenerating(snapRes.nodes)) break;
-                    await sleep(800);
-                  }
-                });
-
-                if (pendingApproval) {
-                  const gate = await handleApprovalGate(
-                    backend,
-                    pendingApproval.snap,
-                    pendingApproval.approval,
-                    { notify: Boolean(flags['notify-approval']), tgConfirm: Boolean(flags['tg-confirm']), topic: notifyTopic }
-                  );
-                  if (gate.resolved) {
-                    finalStatus = 'running';
-                    anyReopened = true;
-                  } else {
-                    anyAwaitingApproval = true;
-                  }
-                }
-
-                upsertAgent(
-                  {
-                    id: a.id,
-                    namespace,
-                    chatTitle: matched ? matched.title : a.chatTitle,
-                    sidebarIndex: matched ? matched.index : a.sidebarIndex,
-                    reply: finalStatus === 'completed' ? (reply?.text || null) : null,
-                    retryCount: retries,
-                    lastError,
-                    status: finalStatus,
-                  },
-                  { namespace }
-                );
-              } catch (e) {
-                upsertAgent({ id: a.id, namespace, readError: e.message }, { namespace });
-              }
-            }
-          }
-          if (flags['return-to']) {
-            await withUiLock(`poll-return:${namespace}`, async () => {
-              try {
-                await switchToChatTitle(backend, flags['return-to']);
-              } catch {}
-            });
-          }
+      const allSettled = !tracked.some((a) => a.status === 'running' || a.status === 'spawning');
+      if (inspect) {
+        // An approval should not wait for the other agents to finish.
+        const urgent = (a) => flags['tg-confirm'] && a.status === 'awaiting_approval' && !refused.has(a.id);
+        for (const [i, a] of tracked.entries()) {
+          if (allSettled ? a.status !== 'missing' : urgent(a)) tracked[i] = await settle(a);
         }
-
-        if (anyReopened) {
-          await sleep(1500);
-          continue;
-        }
-
-        const finalAgents = targetId ? [getAgent(targetId, { namespace })] : listAgents({ namespace });
-        if (anyAwaitingApproval) {
-          out({ ok: false, namespace, status: 'awaiting_approval', agents: finalAgents }, asJson);
-          process.exit(2);
-        }
-        const summary = finalAgents.map((a) => `${a.id}=${a.status}`).join(', ');
-        const notifiedDone = flags['notify-done']
-          ? notifyDone(`Gemini Desktop poll [${namespace}] selesai: ${summary}`, notifyTopic)
-          : false;
-        out({ ok: true, namespace, status: 'completed', notifiedDone, agents: finalAgents }, asJson);
-        return;
       }
-
+      if (!tracked.some((a) => a.status === 'running' || a.status === 'spawning')) {
+        timedOut = false;
+        break;
+      }
       await sleep(1500);
     }
 
-    const finalAgents = targetId ? [getAgent(targetId, { namespace })] : listAgents({ namespace });
-    const summary = finalAgents.map((a) => `${a.id}=${a.status}`).join(', ');
-    const notifiedDone = flags['notify-done']
-      ? notifyDone(`Gemini Desktop poll [${namespace}] timeout (${Math.round(timeoutMs / 1000)}s): ${summary}`, notifyTopic)
+    if (flags['return-to']) await withUiLock(`poll-return:${namespace}`, () => returnTo(backend, flags['return-to']));
+
+    const bad = tracked.filter((a) => a.status !== 'completed');
+    const status = timedOut ? 'timeout' : bad.some((a) => a.status === 'awaiting_approval') ? 'awaiting_approval' : bad.length ? 'failed' : 'completed';
+    const summary = tracked.map((a) => `${a.id}=${a.status}`).join(', ');
+    const notifiedDone = flags['notify-done'] && status !== 'awaiting_approval'
+      ? notifyDone(`Gemini Desktop poll [${namespace}] ${timedOut ? `timeout (${Math.round(timeoutMs / 1000)}s)` : 'selesai'}: ${summary}`, notifyTopic)
       : false;
-    out({ ok: false, namespace, status: 'timeout', notifiedDone, agents: finalAgents }, asJson);
-    process.exit(124);
+    out(
+      {
+        ok: status === 'completed',
+        namespace,
+        status,
+        ...(status === 'completed' ? {} : { error: bad.map((a) => `${a.id}: ${a.status}${a.lastError ? ` (${a.lastError})` : ''}`).join('; ') }),
+        notifiedDone,
+        agents: tracked,
+      },
+      asJson
+    );
+    if (status !== 'completed') process.exit({ awaiting_approval: 2, failed: 3, timeout: 124 }[status]);
+    return;
   }
 
   if (command === 'read') {
@@ -1209,54 +1208,13 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
     if (!agent) throw new Error(`Tracked agent "${namespace}/${id}" not found.`);
 
     const res = await withUiLock(`read:${namespace}:${id}`, async ({ waitedMs }) => {
-      await healMissingAgents(backend, { namespace });
-      agent = getAgent(id, { namespace });
-      const matched = await switchToChatTitle(backend, agent.chatTitle, agent.sidebarIndex);
-      let reply = null;
-      let snap = null;
-      let nodes = [];
-      let retries = agent.retryCount || 0;
-      let finalStatus = null;
-      let lastError = null;
-      for (let attempt = 0; attempt < 10; attempt++) {
-        const s = await getSnapshot(backend, 350);
-        snap = s.snap;
-        nodes = s.nodes;
-        const sErr = detectSessionError(nodes);
-        if (sErr.hasError) {
-          if (retries < maxRetries && sErr.retryButton) {
-            retries += 1;
-            await backend.clickElement(sErr.retryButton.index);
-            await sleep(1500 * retries);
-            continue;
-          }
-          finalStatus = 'failed';
-          lastError = sErr.message || 'Session ended unexpectedly';
-          break;
-        }
-        reply = extractLastReply(nodes);
-        if (reply && !isGenerating(nodes)) break;
-        await sleep(700);
-      }
-      const updated = upsertAgent(
-        {
-          id: agent.id,
-          namespace,
-          chatTitle: matched.title,
-          sidebarIndex: matched.index,
-          reply: finalStatus === 'failed' ? null : (reply?.text || null),
-          retryCount: retries,
-          lastError,
-          status: finalStatus || (isGenerating(nodes) ? 'running' : 'completed'),
-        },
-        { namespace }
-      );
-      if (flags['return-to']) {
-        try {
-          await switchToChatTitle(backend, flags['return-to']);
-        } catch {}
-      }
-      return { ok: Boolean(reply), agent: updated, waitedMs, windowTitle: snap?.window?.title || '' };
+      const { openTitle } = await readSidebar(backend);
+      // Someone asked for this agent, so look for its chat even if an earlier sync gave up on it.
+      agent = (await syncAgents(backend, { namespace, find: (a) => a.id === id })).find((a) => a.id === id);
+      const { pin, status, lastError, reply, retryCount } = await inspectAgent(backend, agent, { maxRetries });
+      const updated = upsertAgent({ id, namespace, chatTitle: pin.title, status, lastError, reply, retryCount }, { namespace });
+      await returnTo(backend, flags['return-to'] || openTitle);
+      return { ok: Boolean(reply), agent: updated, waitedMs, windowTitle: `Gemini — ${pin.title}` };
     });
 
     if (asJson) {
@@ -1279,66 +1237,33 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
     const prompt = args.join(' ').trim();
     if (!prompt) throw new Error('Usage: gemini-desktop-ctl send "<prompt>" [--new-chat] [--model <name>] [--wait]');
 
+    if (flags.to && flags['new-chat']) throw new Error('Use either --to or --new-chat.');
+    let pin = null;
     const sent = await withUiLock('send', async ({ waitedMs }) => {
-      if (flags['new-chat']) {
-        const { nodes } = await getSnapshot(backend, 350);
-        const btn = findNewChatButton(nodes);
-        if (!btn) throw new Error('Could not find "New chat" button in Gemini Desktop.');
-        await backend.clickElement(btn.index);
-        await sleep(600);
-        await ensureNewChatMode(backend, flags.chat ? 'chat' : 'task');
-      }
-
-      if (flags.model) {
-        await setModelInternal(backend, flags.model);
-      }
-
-      const { nodes } = await getSnapshot(backend, 350);
-      const input = findInputBox(nodes);
-      if (!input) throw new Error('Could not find text entry area in Gemini Desktop.');
-      await fillAndSubmitPrompt(backend, input, prompt);
-      return { ok: true, action: 'sent', newChat: Boolean(flags['new-chat']), model: flags.model || null, promptLength: prompt.length, waitedMs };
+      let target = null;
+      if (flags['new-chat']) await openNewChat(backend, flags.chat ? 'chat' : 'task');
+      else if (flags.to) target = (await switchToChat(backend, flags.to)).title;
+      else target = (await readSidebar(backend)).openTitle;
+      if (flags.model) await setModelInternal(backend, flags.model);
+      pin = await submitPrompt(backend, prompt, target);
+      return { ok: true, action: 'sent', chatTitle: pin.title, newChat: Boolean(flags['new-chat']), model: flags.model || null, promptLength: prompt.length, waitedMs };
     });
 
     if (!flags.wait) {
       out(sent, asJson);
       return;
     }
-
-    await sleep(800);
-    const waitResult = await waitUntilDone(backend, {
-      timeoutMs: flags.timeout ? Number(flags.timeout) : 120000,
-      notify: Boolean(flags['notify-approval']),
-      tgConfirm: Boolean(flags['tg-confirm']),
-      notifyDone: Boolean(flags['notify-done']),
-      topic: notifyTopic,
-      maxRetries,
-    });
-    out({ ok: waitResult.status === 'completed', ...waitResult }, asJson);
-    if (waitResult.status === 'awaiting_approval') process.exit(2);
-    if (waitResult.status === 'failed') process.exit(3);
-    if (waitResult.status === 'timeout') process.exit(124);
+    await finishWait(pin);
     return;
   }
 
   if (command === 'wait') {
-    const waitResult = await waitUntilDone(backend, {
-      timeoutMs: flags.timeout ? Number(flags.timeout) : 120000,
-      notify: Boolean(flags['notify-approval']),
-      tgConfirm: Boolean(flags['tg-confirm']),
-      notifyDone: Boolean(flags['notify-done']),
-      topic: notifyTopic,
-      maxRetries,
-    });
-    out({ ok: waitResult.status === 'completed', ...waitResult }, asJson);
-    if (waitResult.status === 'awaiting_approval') process.exit(2);
-    if (waitResult.status === 'failed') process.exit(3);
-    if (waitResult.status === 'timeout') process.exit(124);
+    await finishWait(await withUiLock('wait', () => pinChat(backend, args.join(' ').trim() || null)));
     return;
   }
 
   if (command === 'read-reply') {
-    const { snap, nodes } = await getSnapshot(backend, 350);
+    const { snap, nodes } = await getSnapshot(backend);
     const reply = extractLastReply(nodes);
     if (asJson) {
       out({ ok: Boolean(reply), windowTitle: snap.window?.title || '', reply }, true);

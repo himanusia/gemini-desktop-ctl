@@ -6,14 +6,23 @@ const DEFAULT_PATH =
   process.env.GEMINI_CTL_REGISTRY ||
   path.join(os.homedir(), '.config', 'gemini-desktop-ctl', 'agents.json');
 
+/** Throws on an unreadable file: treating it as empty would make the next save wipe it. */
 export function loadRegistry(filePath = DEFAULT_PATH) {
+  let raw;
   try {
-    if (!fs.existsSync(filePath)) return { agents: [] };
-    const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    return { agents: Array.isArray(raw.agents) ? raw.agents : [] };
-  } catch {
-    return { agents: [] };
+    raw = fs.readFileSync(filePath, 'utf8');
+  } catch (e) {
+    if (e.code === 'ENOENT') return { agents: [] };
+    throw e;
   }
+  let agents;
+  try {
+    agents = JSON.parse(raw).agents;
+  } catch {}
+  if (!Array.isArray(agents)) {
+    throw new Error(`Agent registry ${filePath} is unreadable. Fix it or move it away; nothing was changed.`);
+  }
+  return { agents };
 }
 
 export function saveRegistry(data, filePath = DEFAULT_PATH) {

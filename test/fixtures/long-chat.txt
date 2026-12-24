@@ -1,0 +1,339 @@
+App=com.google.GeminiMacOS (pid 4242)
+Window: "Gemini — Olive pine quartz riv", App: Gemini.
+
+0 standard window Gemini — Olive pine quartz riv
+	1 split group
+		2 button Search
+		3 button Amber basil ce
+		4 button Delta ember fjord grove hazel iris juniper
+		5 button New chat
+		6 scroll area, Secondary Actions: scroll up, scroll down
+			7 list Sidebar
+				8 outline row
+					9 cell
+						10 button Kelp lo
+				11 outline row
+					12 cell
+						13 button Maple
+				14 outline row
+					15 cell
+						16 button Olive pin
+				17 outline row
+					18 cell
+						19 button Quartz ri
+				20 outline row
+					21 cell
+						22 button Sage t
+				23 outline row
+					24 cell
+						25 button Amber basil cedar delta em
+						26 button Fjord grove
+				27 outline row
+					28 cell
+						29 button All, Value: expanded
+						30 button Filter chats by task state, All
+				31 outline row
+					32 cell
+						33 button Iris juniper kelp lotus maple ne, In progress
+				34 outline row
+					35 cell
+						36 button (selected) Olive pine quartz riv
+				37 outline row
+					38 cell
+						39 button Sage thyme amber basil ced, In progress
+				40 outline row
+					41 cell
+						42 button Delta ember fjord grove haze
+				43 outline row
+					44 cell
+						45 button Iris juniper kelp lotus mapl
+				46 outline row
+					47 cell
+						48 button Nectar olive pine qua, Needs attention
+				49 outline row
+					50 cell
+						51 button River sage thyme amber basil ce
+				52 outline row
+					53 cell
+						54 button Delta ember fjord grove haze
+				55 outline row
+					56 cell
+						57 button Iris juniper kelp lotus mapl
+				58 outline row
+					59 cell
+						60 button Nectar olive pine quartz river s
+				61 outline row
+					62 cell
+						63 button Thyme amber basil cedar delt
+				64 outline row
+					65 cell
+						66 button Ember fjord grove hazel iri
+				67 outline row
+					68 cell
+						69 button Juniper kelp
+				70 outline row
+					71 cell
+						72 button Lotus ma
+				73 outline row
+					74 cell
+						75 button Nectar olive pine quartz river sage thyme
+				76 outline row
+					77 cell
+						78 button Basil cedar delta ember fjord g
+				79 outline row
+					80 cell
+						81 button Hazel iris juniper kelp lotus mapl
+				82 outline row
+					83 cell
+						84 button Nectar olive pine quartz r
+				85 outline row
+					86 cell
+						87 button Sage thyme amber basil cedar delta ember fjo
+				88 outline row
+					89 cell
+						90 button Grove hazel iris juni
+				91 outline row
+					92 cell
+						93 button Kelp lotus maple nectar ol
+				94 outline row
+					95 cell
+						96 button Pine quartz river sage thy
+				97 outline row
+					98 cell
+						99 button Amber basil cedar delt
+			100 item 100
+				101 item 101
+				102 item 102
+				103 item 103
+				104 item 104
+				105 item 105
+		106 menu button Ember fjord grove ha
+		107 splitter, Value: 260
+		108 container Chat turn navigation, 9 turns, Secondary Actions: increment, decrement
+		109 scroll area, Value: What’s next?, Secondary Actions: scroll up, scroll down
+			110 text entry area (settable) What’s next?
+		111 button Attach
+		112 button Iris juniper kelp lotus maple nec
+		113 button Olive pine quart
+		114 button Share screen
+		115 button Neon, Choose model, Secondary Actions: Neon
+		116 button River sage thyme am
+		117 scroll area, Secondary Actions: scroll up, scroll down
+			118 table row
+				119 cell
+					120 heading Basil cedar delta ember fjord g
+			121 table row Hazel iris juniper kelp lotus maple nectar olive pine quartz river sage thyme amber
+				122 cell Basil cedar delta ember fjord grove hazel iris juniper kelp lotus maple nectar oliv
+					123 button Pine quartz river sage thyme amber basil cedar delta ember, Value: Collapsed
+					124 text Fjord grove hazel iris juniper kelp lotus maple nectar olive pine quartz river sage thyme amber basil cedar delta ember fjord grove hazel iris juniper kelp lotus maple nectar olive pine quartz river s
+					125 button Good response
+					126 button Bad response
+					127 button Copy response
+					128 button More actions
+			129 table row
+				130 cell
+					131 heading Thyme a
+			132 table row Basil cedar delta ember fjord grove
+				133 cell Iris juniper kelp lotus maple nectar
+					134 button Olive pine quartz river sage thyme, Value: Collapsed
+					135 text, Secondary Actions: show menu
+					136 text basil-136.md
+					137 text 01 Jan at 9.00 AM
+					138 button Open
+			139 table row
+				140 cell
+					141 button Delta ember fjord g, Value: Collapsed
+					142 text Hazel iris juniper kelp lotus maple nectar oli
+					143 text Pine quartz river sage th
+					144 button Amber basil cedar delta ember, Value: Collapsed
+					145 button Grove hazel iris juniper kelp lotus mapl, Value: Collapsed
+					146 text Nectar olive pine quartz river sage thyme amber basil
+					147 text, Secondary Actions: show menu
+			148 table row
+				149 cell
+					150 button Cedar delta ember f, Value: Collapsed
+					151 text Grove hazel iris juniper kelp lotus maple nectar olive p
+					152 text Quartz river sage thyme a
+					153 button Basil cedar delta ember fjord grove, Value: Collapsed
+					154 button Hazel iris juniper kelp lotus m, Value: Collapsed
+					155 text Nectar olive pine quartz river sage thyme amber basil cedar delta ember fjord g
+					156 text, Secondary Actions: show menu
+			157 table row
+				158 cell
+					159 button Hazel iris juniper, Value: Collapsed
+					160 text Lotus maple nectar olive pine quartz river s
+					161 text Thyme amber basil cedar delta ember fjord g
+					162 text Hazel iris juniper kelp l
+					163 button Maple nectar olive pine quartz, Value: Collapsed
+					164 button River sage thyme amber basil c, Value: Collapsed
+					165 text, Secondary Actions: show menu
+			166 table row
+				167 cell
+					168 button Delta ember fjord g, Value: Collapsed
+					169 text Hazel iris juniper kelp lotus maple nectar o
+					170 text Pine quartz river sage thyme amber basil ce
+					171 text Delta ember fjord grove h
+					172 button Iris juniper kelp lotus maple, Value: Collapsed
+					173 button Olive pine quartz river sage t, Value: Collapsed
+					174 text, Secondary Actions: show menu
+			175 table row
+				176 cell
+					177 button Amber basil cedar delta ember fjord, Value: Collapsed
+					178 container Grove hazel iris juniper kelp lotus maple nectar olive pine quartz river sage thyme amber basil cedar delta ember fjord grove hazel iris juniper kelp lotus maple nectar olive pine quartz ri
+					179 button Good response
+					180 button Bad response
+					181 button Copy response
+					182 button More actions
+			183 table row
+				184 cell
+					185 heading Sage thyme amber basil c
+			186 table row Delta ember fjord grove hazel ir
+				187 cell Juniper kelp lotus maple nectar
+					188 button Pine quartz river sage thyme amber basil ce, Value: Collapsed
+					189 container Delta ember fjord grove hazel iris juniper kelp lotus maple nectar olive pine quartz river sage thyme amber basil cedar delta ember fjord grove hazel iris juniper kelp lotus maple nectar olive pine qu
+					190 text river-190.md
+					191 text 01 Jan at 9.00 AM
+					192 button Open
+					193 button Good response
+					194 button Bad response
+					195 button Copy response
+					196 button More actions
+			197 table row
+				198 cell
+					199 heading Thyme amber
+			200 table row
+				201 cell
+					202 button Cedar delta ember fjord grove hazel iris juniper kelp, Value: Collapsed
+					203 container Lotus maple nectar olive pine quartz river sage thyme amber basil cedar delta ember fjord grove hazel iris juniper kelp lotus maple nectar olive pine quartz river sage thyme amber basil cedar delta em
+					204 button Good response
+					205 button Bad response
+					206 button Copy response
+					207 button More actions
+			208 table row
+				209 cell
+					210 heading Fjord grove hazel iris juniper kelp lot
+			211 table row Maple nectar olive pine quartz river sage thyme amber basil cedar delta ember fjord grove hazel iris juniper kelp lotus maple nectar olive pine quartz river sage thyme
+				212 cell Amber basil cedar delta ember fjord grove hazel iris juniper kelp lotus maple nectar olive pine quartz river sage thyme amber basil cedar delta ember fjord grove hazel
+					213 button Iris juniper kelp lotus maple nectar olive pine quartz river sag, Value: Collapsed
+					214 text Thyme amber basil cedar delta ember fjord grove hazel iris juniper kelp lotus maple nectar olive pine quartz river sage thyme amber basil cedar delta ember fjord grove hazel iris juniper kelp lotus ma
+					215 button Good response
+					216 button Bad response
+					217 button Copy response
+					218 button More actions
+			219 table row
+				220 cell
+					221 heading Nectar olive pine
+			222 table row Quartz river sage thyme amber basil cedar delta ember fjord grove hazel iris juniper kelp lotus maple nectar olive pine quartz river sage thyme amber basil cedar delta ember fjord grove hazel iris jun
+				223 cell Kelp lotus maple nectar olive pine quartz river sage thyme amber basil cedar delta ember fjord grove hazel iris juniper kelp lotus maple nectar olive pine quartz river sage thyme amber basil cedar del
+					224 button Ember fjord grove hazel iris juniper kelp lo, Value: Collapsed
+					225 text Maple nectar olive pine quartz river sage thyme amber basil cedar delta ember fjord grove hazel iris juniper kelp lotus maple nectar olive pine quartz river sage thyme amber basil cedar delta ember fj
+					226 text grove-226.md
+					227 text 01 Jan at 9.00 AM
+					228 button Open
+					229 text iris-229.md
+					230 text 01 Jan at 9.00 AM
+					231 button Open
+					232 text kelp-232.md
+					233 text 01 Jan at 9.00 AM
+					234 button Open
+					235 text maple-235.md
+					236 text 01 Jan at 9.00 AM
+					237 button Open
+					238 text olive-238.md
+					239 text 01 Jan at 9.00 AM
+					240 button Open
+					241 text quartz-241.md
+					242 text 01 Jan at 9.00 AM
+					243 button Open
+					244 text river-244.md
+					245 text 01 Jan at 9.00 AM
+					246 button Open
+					247 text thyme-247.md
+					248 text 01 Jan at 9.00 AM
+					249 button Open
+					250 button Good response
+					251 button Bad response
+					252 button Copy response
+					253 button More actions
+			254 table row
+				255 cell
+					256 heading Basil
+			257 table row Delta ember fjord grove hazel iris juniper kelp lotus maple nectar olive pine quartz river sa
+				258 cell Thyme amber basil cedar delta ember fjord grove hazel iris juniper kelp lotus maple nectar ol
+					259 button Pine quartz river sage thyme amber basil ceda, Value: Collapsed
+					260 container Delta ember fjord grove hazel iris juniper kelp lotus maple nectar olive pine quartz river sage thyme amber basil cedar delta ember fjord grove hazel iris juniper kelp lotus maple nectar olive pine qu
+					261 text river-261.md
+					262 text 01 Jan at 9.00 AM
+					263 button Open
+					264 text thyme-264.md
+					265 text 01 Jan at 9.00 AM
+					266 button Open
+					267 text basil-267.md
+					268 text 01 Jan at 9.00 AM
+					269 button Open
+					270 text delta-270.md
+					271 text 01 Jan at 9.00 AM
+					272 button Open
+					273 text fjord-273.md
+					274 text 01 Jan at 9.00 AM
+					275 button Open
+					276 text hazel-276.md
+					277 text 01 Jan at 9.00 AM
+					278 button Open
+					279 button Good response
+					280 button Bad response
+					281 button Copy response
+					282 button More actions
+			283 table row
+				284 cell
+					285 heading Juniper
+			286 table row Lotus maple nectar olive pine quartz
+				287 cell River sage thyme amber basil cedar d
+					288 button Ember fjord grove hazel iris juniper kelp lotus ma, Value: Collapsed
+					289 container Nectar olive pine quartz river sage thyme amber basil cedar delta ember fjord grove hazel iris juniper kelp lotus maple nectar olive pine quartz river sage thyme amber basil cedar delta ember fjord gr
+						290 text entry area Hazel iris juniper kelp lotus maple nectar olive pine quartz river sage thyme amber basil cedar delta ember fjord grove hazel iris juniper kelp lotus maple nectar olive pine quartz river sage thyme am
+							291 link Basil
+							292 link Delta
+					293 text fjord-293.md
+					294 text 01 Jan at 9.00 AM
+					295 button Open
+					296 button Good response
+					297 button Bad response
+					298 button Copy response
+					299 button More actions
+			300 table row
+				301 cell
+					302 heading Hazel iris juniper kelp lotus maple nectar olive pine qu
+			303 table row River sage thyme amber basil cedar delta ember fjord grove hazel iris juniper kelp lotus maple nectar olive pine quartz rive
+				304 cell Sage thyme amber basil cedar delta ember fjord grove hazel iris juniper kelp lotus maple nectar olive pine quartz river sage
+					305 button Thyme amber basil cedar delta ember fjord grove hazel i, Value: Collapsed
+					306 text Juniper kelp lotus maple nectar olive pine quartz river sage thyme amber basil cedar delta ember fjord grove hazel iris juniper kelp lotus maple nectar olive pine quartz river sage thyme amber basil c
+					307 text delta-307.md
+					308 text 01 Jan at 9.00 AM
+					309 button Open
+					310 button Good response
+					311 button Bad response
+					312 button Fjord grov
+					313 button Copy response
+					314 button More actions
+			315 table row info
+				316 cell Hazel iris junipe
+					317 text info
+					318 text entry area Kelp lotus maple nectar olive pine quartz river sage thyme amber basil cedar delta ember fjord grove hazel iris juniper kelp lotus maple nectar olive
+						319 link View backups
+					320 container Gemini is AI and can make mistakes.
+			321 table row
+				322 cell
+			323 item 323
+			324 item 324
+				325 item 325
+				326 item 326
+				327 item 327
+				328 item 328
+				329 item 329
+	330 toolbar
+		331 button More actions, Secondary Actions: increment, decrement, delete, cancel, Move previous, Move next, Remove from toolbar
+		332 button Overview panel, Secondary Actions: increment, decrement, delete, cancel, Move previous, Remove from toolbar
+	333 item 333
+	334 item 334
+	335 item 335

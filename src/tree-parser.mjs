@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 /**
  * Parses Orca computer-use accessibility treeText into structured nodes.
  * Line format: "<tabs><index> <role> [(flags)] <rest>"
@@ -31,7 +33,9 @@ const ROLE_PREFIXES = [
   'menu',
 ];
 
-const APPROVAL_BUTTON_RE = /^(accept|approve|approve & continue|allow|allow once|allow always|allow access|confirm|connect|grant access|connect folder|run command|yes, allow|izinkan|izinkan sekali|izinkan selalu|setujui|jalankan|hubungkan|konfirmasi)$/i;
+const APPROVAL_BUTTON_RE = /^(accept|approve|approve & continue|allow|allow once|allow always|always allow|allow for (this )?(chat|thread)|allow access|confirm|connect|grant access|connect folder|run command|yes, allow|izinkan|izinkan sekali|izinkan selalu|setujui|jalankan|hubungkan|konfirmasi)$/i;
+const ALLOW_ONCE_RE = /\b(once|sekali)\b/i;
+const ALLOW_FOREVER_RE = /\b(always|selalu|for (this )?(chat|thread))\b/i;
 
 export function parseTree(treeText = '') {
   const nodes = [];
@@ -160,7 +164,7 @@ export function isGenerating(nodes) {
 const SESSION_ERROR_TEXT_RE = /(couldn[’']t continue this session|session ended unexpectedly|something went wrong|restart the conversation from an earlier message|rate limit|quota exceeded)/i;
 const RETRY_BUTTON_RE = /^(try again|retry)$/i;
 const GO_BACK_BUTTON_RE = /^go back$/i;
-const DENY_BUTTON_RE = /^(deny|reject|decline|cancel|don['’]t allow|do not allow|dismiss|tolak|batal|jangan izinkan)$/i;
+const DENY_BUTTON_RE = /^(deny|reject|decline|cancel|not now|don['’]t allow|do not allow|dismiss|tolak|batal|jangan izinkan)$/i;
 const CHROME_BUTTON_RE = /^(new chat|chat|task|send|send message|submit|stop response|try again|retry|go back|all|filter chats|more actions|share conversation|overview panel|remove from toolbar|copy|good response|bad response|regenerate|edit|close|back|next|previous|settings|preferences|help|attach|upload|add files|microphone|voice|choose model)/i;
 
 export function detectSessionError(nodes) {
@@ -173,6 +177,8 @@ export function detectSessionError(nodes) {
   const errorNode = nodes.find(
     (n) =>
       (n.role === 'text' || n.role === 'static text' || n.role === 'container' || n.role === 'heading') &&
+      // An error card is a short notice; a long answer may just mention a rate limit.
+      n.label.length <= 160 &&
       SESSION_ERROR_TEXT_RE.test(n.label)
   ) || null;
 
@@ -199,57 +205,59 @@ function getSidebarIndexRange(nodes) {
   return { start: sidebarIdx, end };
 }
 
+/** A row in the sidebar reads "<title>, <state>" while its task needs watching. */
+const CHAT_STATES = { 'in progress': 'in_progress', 'needs attention': 'needs_attention' };
+
+/** How far apart, in elements, the buttons of one permission card can be. */
+const CARD_SPAN = 8;
+
+/**
+ * Finds a permission card: an approving button with a refusing one next to it. Every Gemini card has both,
+ * and the pair is what tells it from a lone "Connect" or "Allow" elsewhere in the window.
+ * `id` identifies what is being asked, so a later click can check it is still the same request.
+ */
 export function detectApprovalPrompt(nodes) {
   const sidebar = getSidebarIndexRange(nodes);
-  const inSidebar = (pos) => sidebar.start !== -1 && pos >= sidebar.start && pos <= sidebar.end;
+  const buttons = [];
+  nodes.forEach((n, pos) => {
+    if (n.role !== 'button' || (sidebar.start !== -1 && pos >= sidebar.start && pos <= sidebar.end)) return;
+    const label = n.label.split(',')[0].trim();
+    if (APPROVAL_BUTTON_RE.test(label)) buttons.push({ pos, label, node: n, allow: true });
+    else if (DENY_BUTTON_RE.test(label)) buttons.push({ pos, label, node: n, allow: false });
+  });
 
-  const matches = [];
-  const denyMatches = [];
-  let firstMatchPos = -1;
+  const near = (a, b) => Math.abs(a.pos - b.pos) <= CARD_SPAN;
+  const first = buttons.find((b) => b.allow && buttons.some((d) => !d.allow && near(b, d)));
+  if (!first) return { pending: false, id: null, context: '', buttons: [], denyButtons: [] };
 
-  for (let i = 0; i < nodes.length; i++) {
-    if (inSidebar(i)) continue;
+  const card = buttons.filter((b) => near(b, first));
+  const start = card[0].pos;
+  const snippets = [];
+  // Text above the buttons, but not the finished answer before the card, which ends in "Copy response" etc.
+  const answerEnd = nodes.findLastIndex((n, i) => i < start && n.role === 'button' && /^(good|bad|copy) response$|^more actions$/i.test(n.label));
+  for (let i = Math.max(0, start - 10, answerEnd + 1); i < start; i++) {
     const n = nodes[i];
-    if (n.role !== 'button') continue;
-    const primary = n.label.split(',')[0].trim();
-    if (APPROVAL_BUTTON_RE.test(primary)) {
-      if (firstMatchPos === -1) firstMatchPos = i;
-      matches.push(n);
-    } else if (DENY_BUTTON_RE.test(primary)) {
-      denyMatches.push(n);
-    }
+    if (i <= sidebar.end || !['text', 'static text', 'heading', 'container'].includes(n.role)) continue;
+    const text = n.label.replace(/,\s*Secondary Actions:.*$/i, '').trim();
+    if (text.length >= 4 && !CONTAINER_CHROME_RE.test(text) && !snippets.includes(text)) snippets.push(text);
   }
-
-  let context = '';
-  if (firstMatchPos !== -1) {
-    const snippets = [];
-    for (let i = Math.max(0, firstMatchPos - 10); i < firstMatchPos; i++) {
-      if (inSidebar(i)) continue;
-      const n = nodes[i];
-      if ((n.role === 'text' || n.role === 'static text' || n.role === 'heading') && n.label) {
-        const cleaned = n.label.replace(/,\s*Secondary Actions:.*$/i, '').trim();
-        if (cleaned.length >= 4 && !snippets.includes(cleaned)) {
-          snippets.push(cleaned);
-        }
-      }
-    }
-    context = snippets.slice(-3).join(' — ').slice(0, 240);
-  }
-
-  // Only include denyButtons that are near the approval buttons (within 8 nodes)
-  const nearDeny = firstMatchPos === -1
-    ? []
-    : denyMatches.filter((d) => {
-        const pos = nodes.indexOf(d);
-        return Math.abs(pos - firstMatchPos) <= 8;
-      });
-
+  const asked = snippets.slice(-3);
+  const pick = (allow) =>
+    card.filter((b) => b.allow === allow).map((b) => ({ index: b.node.index, label: b.label, rawLabel: b.node.label }));
   return {
-    pending: matches.length > 0,
-    context,
-    buttons: matches.map((m) => ({ index: m.index, label: m.label.split(',')[0].trim(), rawLabel: m.label })),
-    denyButtons: nearDeny.map((m) => ({ index: m.index, label: m.label.split(',')[0].trim(), rawLabel: m.label })),
+    pending: true,
+    id: createHash('sha256').update(JSON.stringify([asked, card.map((b) => b.label)])).digest('hex').slice(0, 12),
+    context: asked.map((s) => (s.length > 200 ? `${s.slice(0, 200)}…` : s)).join(' — '),
+    buttons: pick(true),
+    denyButtons: pick(false),
   };
+}
+
+/** The approving button that grants the least. */
+export function pickApproveButton(buttons) {
+  return (
+    buttons.find((b) => ALLOW_ONCE_RE.test(b.label)) || buttons.find((b) => !ALLOW_FOREVER_RE.test(b.label)) || buttons[0] || null
+  );
 }
 
 export function detectInteractiveQuestion(nodes) {
@@ -407,12 +415,12 @@ export function extractSidebarChats(nodes) {
     if (!passedAllHeader) continue;
     if (/^Filter chats/i.test(cleanLabel)) continue;
 
-    const inProgress = /,?\s*In progress$/i.test(cleanLabel);
-    const title = cleanLabel.replace(/,?\s*In progress$/i, '').trim();
+    const [, title, suffix] = cleanLabel.match(/^(.*?)(?:,\s*(In progress|Needs attention))?$/i);
+    const state = CHAT_STATES[suffix?.toLowerCase()] || null;
     const selected = n.flags.some((f) => f.toLowerCase() === 'selected');
 
     if (title) {
-      chats.push({ index: n.index, title, selected, inProgress });
+      chats.push({ index: n.index, title, selected, state, inProgress: state === 'in_progress' });
     }
   }
 

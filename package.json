@@ -6,6 +6,9 @@
   "bin": {
     "gemini-desktop-ctl": "./bin/gemini-desktop-ctl.mjs"
   },
+  "scripts": {
+    "test": "node --test \"test/*.test.mjs\""
+  },
   "engines": {
     "node": ">=20"
   }

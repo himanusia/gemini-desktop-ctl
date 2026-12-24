@@ -52,6 +52,12 @@ gemini-desktop-ctl poll --all --namespace review-run --read --return-to "Your Ma
 gemini-desktop-ctl read audit-a --namespace review-run
 ```
 
+Send a follow-up to an existing chat by name. Do not combine `switch-chat` with a separate `send`, because another session can switch chats in between:
+
+```bash
+gemini-desktop-ctl send --to "Exact chat title" --wait "Follow-up..." --json
+```
+
 5. Use explicit human-in-the-loop approval when running long tasks with `send --wait` or `wait`:
 
 ```bash
@@ -73,6 +79,9 @@ gemini-desktop-ctl clear-agents --namespace review-run --completed-only
 
 - **Never click native `NSMenu` or send right-click (`--mouse-button right`) in background mode.** macOS AppKit menus opened via background Accessibility can leave invisible modal state that blocks manual clicks in Gemini Desktop. Use `rename-agent` for local tracker aliases rather than attempting to open sidebar context menus.
 - **Never auto-click approval buttons silently.** Only resolve Accept/Approve/Allow prompts manually or via `--tg-confirm` after explicit user confirmation.
-- **Always pass `--namespace <session>` when multiple sessions share the CLI.** UI mutations automatically queue via `~/.config/gemini-desktop-ctl/ui.lock` (with stale-PID recovery), and namespaces keep each session's registry isolated.
+- **Always pass `--namespace <session>` when multiple sessions share the CLI.** UI mutations automatically queue via `~/.config/gemini-desktop-ctl/ui.lock` (only a dead owner loses it), and namespaces keep each session's registry isolated.
 - **Automatic session error recovery.** If Gemini Desktop shows `"Couldn't continue this session"` with a `Try again` button, `wait`, `poll`, and `read` automatically click `Try again` up to `--max-retries 2` (disable with `--no-auto-retry`) and mark the agent `failed` if retries are exhausted. Use `gemini-desktop-ctl retry` to trigger a manual retry on the active chat.
-- **Expect chat auto-renaming.** Gemini Desktop renames new chats shortly after submission. `gemini-desktop-ctl` self-heals shifted sidebar indices and renamed titles by matching the chat's first user heading against `promptPreview`.
+- **Expect chat auto-renaming.** Gemini Desktop renames new chats shortly after submission. `gemini-desktop-ctl` finds a renamed chat again by comparing its first message with `promptPreview`; if it cannot, the agent becomes `missing`.
+- **Ambiguous titles fail.** When several chats share a title or match a partial one, nothing is clicked. Pass a longer title.
+- **`send` failing with "not confirmed" does not prove the message was not sent.** Look at the chat before sending again.
+- **`poll` is `ok` only when every tracked agent completed.** Exit codes: 2 awaiting approval, 3 failed or missing, 124 timeout.

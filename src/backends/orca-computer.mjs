@@ -175,11 +175,6 @@ function isStaleWindowError(err) {
   );
 }
 
-function isBackgroundUnavailableError(err) {
-  const msg = String(err?.message || '').toLowerCase();
-  return msg.includes('background_unavailable') || msg.includes('on another space');
-}
-
 export class OrcaComputerBackend {
   constructor({
     orcaBin = DEFAULT_ORCA_BIN,
@@ -241,9 +236,9 @@ export class OrcaComputerBackend {
     throw lastErr;
   }
 
-  async resolveWindowId({ forceRefresh = false } = {}) {
+  async resolveWindowId() {
     if (this.explicitWindowId != null) return this.explicitWindowId;
-    if (this.windowId != null && !forceRefresh) return this.windowId;
+    if (this.windowId != null) return this.windowId;
     try {
       const res = await this.listWindows();
       const picked = pickMainGeminiWindow(res?.windows || []);
@@ -255,8 +250,8 @@ export class OrcaComputerBackend {
     return this.windowId;
   }
 
-  async _targetParams({ forceRefreshWindow = false } = {}) {
-    const winId = await this.resolveWindowId({ forceRefresh: forceRefreshWindow });
+  async _targetParams() {
+    const winId = await this.resolveWindowId();
     return {
       app: this.app,
       ...(winId != null ? { windowId: winId } : {}),
@@ -264,8 +259,8 @@ export class OrcaComputerBackend {
     };
   }
 
-  async _targetCliArgs({ forceRefreshWindow = false } = {}) {
-    const winId = await this.resolveWindowId({ forceRefresh: forceRefreshWindow });
+  async _targetCliArgs() {
+    const winId = await this.resolveWindowId();
     const args = ['--app', this.app];
     if (winId != null) {
       args.push('--window-id', String(winId));
@@ -276,14 +271,23 @@ export class OrcaComputerBackend {
     return args;
   }
 
-  async _withWindowRecovery(fn) {
+  /**
+   * Runs one UI action, once. A failed or timed-out action may still have happened, and its element
+   * index means nothing in another window, so the caller has to look again instead of repeating it.
+   */
+  async _act(method, params, cliCommand, cliArgs, cliOptions) {
     try {
-      return await fn(false);
-    } catch (err) {
-      if (this.explicitWindowId == null && isStaleWindowError(err)) {
-        this.windowId = null;
-        return await fn(true);
+      if (this.transport === 'rpc') {
+        const target = await this._targetParams();
+        return await callOrcaRpc(
+          `computer.${method}`,
+          { ...target, noScreenshot: true, treeDiff: false, ...params },
+          { timeoutMs: this.timeoutMs }
+        );
       }
+      return this._runCli(cliCommand, [...(await this._targetCliArgs()), '--no-screenshot', ...cliArgs], cliOptions);
+    } catch (err) {
+      if (this.explicitWindowId == null && isStaleWindowError(err)) this.windowId = null;
       throw err;
     }
   }
@@ -310,164 +314,60 @@ export class OrcaComputerBackend {
     return this._runCli('list-windows', ['--app', this.app], { timeoutMs: 15000 });
   }
 
-  async getAppState({ maxElements = 350, query = null } = {}) {
-    const stepDownLevels = [maxElements];
-    if (maxElements > 180) stepDownLevels.push(180);
-    if (maxElements > 90) stepDownLevels.push(90);
-
-    let lastErr;
-    for (let i = 0; i < stepDownLevels.length; i++) {
-      const limit = stepDownLevels[i];
-      try {
-        return await this._withWindowRecovery(async (forceRefresh) => {
-          if (this.transport === 'rpc') {
-            const target = await this._targetParams({ forceRefreshWindow: forceRefresh });
-            return this._callRpcWithRetry(
-              'computer.getAppState',
-              {
-                ...target,
-                noScreenshot: true,
-                maxElements: limit,
-                ...(query ? { query } : {}),
-              },
-              { timeoutMs: this.timeoutMs, retries: i === 0 ? 1 : 0 }
-            );
-          }
-          const args = [
-            ...(await this._targetCliArgs({ forceRefreshWindow: forceRefresh })),
-            '--no-screenshot',
-            '--max-elements',
-            String(limit),
-          ];
-          if (query) args.push('--query', query);
-          return this._runCli('get-app-state', args);
-        });
-      } catch (err) {
-        lastErr = err;
-        if (i < stepDownLevels.length - 1 && isRetryableError(err)) {
-          await sleep(350);
-          continue;
-        }
-        throw err;
+  /**
+   * Reads the accessibility tree. Orca walks it element by element, so cost follows size: the transcript
+   * of a long chat takes seconds, the sidebar a fraction of one. `rootIndex` reads a single element and
+   * its descendants; it must come from an earlier read in the same session (Orca forgets after ~2 min).
+   */
+  async getAppState({ rootIndex = null } = {}) {
+    const read = async () => {
+      if (this.transport === 'rpc') {
+        return this._callRpcWithRetry(
+          'computer.getAppState',
+          { ...(await this._targetParams()), noScreenshot: true, ...(rootIndex != null ? { rootElementIndex: rootIndex } : {}) },
+          { retries: 1 }
+        );
       }
+      return this._runCli('get-app-state', [
+        ...(await this._targetCliArgs()),
+        '--no-screenshot',
+        ...(rootIndex != null ? ['--element-index', String(rootIndex)] : []),
+      ]);
+    };
+    try {
+      return await read();
+    } catch (err) {
+      if (this.explicitWindowId != null || !isStaleWindowError(err)) throw err;
+      this.windowId = null;
+      return read();
     }
-    throw lastErr;
-  }
-
-  async _withCrossSpaceFallback(actionFn) {
-    if (this.restoreWindow) {
-      return await actionFn(true);
-    }
-    return await actionFn(false);
   }
 
   async clickElement(elementIndex) {
-    return this._withCrossSpaceFallback((restoreWindow) =>
-      this._withWindowRecovery(async (forceRefresh) => {
-        if (this.transport === 'rpc') {
-          const target = await this._targetParams({ forceRefreshWindow: forceRefresh });
-          return this._callRpcWithRetry('computer.click', {
-            ...target,
-            noScreenshot: true,
-            treeDiff: false,
-            elementIndex: Number(elementIndex),
-            ...(restoreWindow ? { restoreWindow: true } : {}),
-          });
-        }
-        const args = [
-          ...(await this._targetCliArgs({ forceRefreshWindow: forceRefresh })),
-          '--no-screenshot',
-          '--element-index',
-          String(elementIndex),
-          ...(restoreWindow ? ['--restore-window'] : []),
-        ];
-        return this._runCli('click', args);
-      })
+    const restore = this.restoreWindow;
+    return this._act(
+      'click',
+      { elementIndex: Number(elementIndex), ...(restore ? { restoreWindow: true } : {}) },
+      'click',
+      ['--element-index', String(elementIndex), ...(restore ? ['--restore-window'] : [])]
     );
   }
 
   async setValue(elementIndex, text) {
-    return this._withWindowRecovery(async (forceRefresh) => {
-      if (this.transport === 'rpc') {
-        const target = await this._targetParams({ forceRefreshWindow: forceRefresh });
-        return this._callRpcWithRetry('computer.setValue', {
-          ...target,
-          noScreenshot: true,
-          treeDiff: false,
-          elementIndex: Number(elementIndex),
-          value: String(text),
-        });
-      }
-      const args = [
-        ...(await this._targetCliArgs({ forceRefreshWindow: forceRefresh })),
-        '--no-screenshot',
-        '--element-index',
-        String(elementIndex),
-        '--value-stdin',
-      ];
-      return this._runCli('set-value', args, { stdin: text });
-    });
+    return this._act(
+      'setValue',
+      { elementIndex: Number(elementIndex), value: String(text) },
+      'set-value',
+      ['--element-index', String(elementIndex), '--value-stdin'],
+      { stdin: text }
+    );
   }
 
   async pasteText(text) {
-    return this._withWindowRecovery(async (forceRefresh) => {
-      if (this.transport === 'rpc') {
-        const target = await this._targetParams({ forceRefreshWindow: forceRefresh });
-        return this._callRpcWithRetry('computer.pasteText', {
-          ...target,
-          noScreenshot: true,
-          treeDiff: false,
-          text: String(text),
-        });
-      }
-      const args = [
-        ...(await this._targetCliArgs({ forceRefreshWindow: forceRefresh })),
-        '--no-screenshot',
-        '--text-stdin',
-      ];
-      return this._runCli('paste-text', args, { stdin: text });
-    });
+    return this._act('pasteText', { text: String(text) }, 'paste-text', ['--text-stdin'], { stdin: text });
   }
 
   async pressKey(key) {
-    return this._withWindowRecovery(async (forceRefresh) => {
-      if (this.transport === 'rpc') {
-        const target = await this._targetParams({ forceRefreshWindow: forceRefresh });
-        return this._callRpcWithRetry('computer.pressKey', {
-          ...target,
-          noScreenshot: true,
-          treeDiff: false,
-          key: String(key),
-        });
-      }
-      const args = [
-        ...(await this._targetCliArgs({ forceRefreshWindow: forceRefresh })),
-        '--no-screenshot',
-        '--key',
-        key,
-      ];
-      return this._runCli('press-key', args);
-    });
-  }
-
-  async hotkey(keyCombo) {
-    return this._withWindowRecovery(async (forceRefresh) => {
-      if (this.transport === 'rpc') {
-        const target = await this._targetParams({ forceRefreshWindow: forceRefresh });
-        return this._callRpcWithRetry('computer.hotkey', {
-          ...target,
-          noScreenshot: true,
-          treeDiff: false,
-          key: String(keyCombo),
-        });
-      }
-      const args = [
-        ...(await this._targetCliArgs({ forceRefreshWindow: forceRefresh })),
-        '--no-screenshot',
-        '--key',
-        keyCombo,
-      ];
-      return this._runCli('hotkey', args);
-    });
+    return this._act('pressKey', { key: String(key) }, 'press-key', ['--key', key]);
   }
 }

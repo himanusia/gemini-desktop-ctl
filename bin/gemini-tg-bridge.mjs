@@ -17,12 +17,11 @@ import path from 'node:path';
 import { OrcaComputerBackend } from '../src/backends/orca-computer.mjs';
 import {
   parseTree,
-  extractSidebarChats,
   detectApprovalPrompt,
-  isGenerating,
-  extractLastReply,
+  pickApproveButton,
 } from '../src/tree-parser.mjs';
 import { withUiLock } from '../src/lock.mjs';
+import { claimUpdates, tgApi } from '../src/telegram-updates.mjs';
 
 const HOME = os.homedir();
 const ENV_FILES = [
@@ -165,15 +164,6 @@ function saveState(state) {
   } catch {}
 }
 
-async function tgApi(token, method, body = {}) {
-  const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
-  return res.json();
-}
-
 async function sendTg(token, chatId, text, { threadId = null, replyMarkup = null, parseMode = null } = {}) {
   const chunks = [];
   const raw = String(text || '');
@@ -258,11 +248,18 @@ async function main() {
     process.exit(1);
   }
 
+  // One getUpdates caller per bot. --tg-confirm gets its taps from here.
+  const updates = await claimUpdates(cfg.token);
+  if (!updates) {
+    console.error('Another process already receives this bot\'s updates (tg-switchboard or gemini-tg-bridge). Not starting.');
+    process.exit(1);
+  }
+
   const state = loadState();
   const commandCenterThreadId = ensureCommandCenterTopic();
-  const backend = new OrcaComputerBackend({ transport: 'rpc' });
+  const backend = new OrcaComputerBackend({ transport: 'rpc', session: 'gemini-tg-bridge' });
 
-  // Pending manual Telegram approval requests: reqId -> { chatTitle, contextText, createdAt }
+  // Pending manual Telegram approval requests: reqId -> { chatTitle, requestId, createdAt }
   const pendingApprovals = new Map();
   // Cooldown map: signature -> timestampMs
   const recentAlerts = new Map();
@@ -270,7 +267,7 @@ async function main() {
   // Flush old pending updates on first boot if offset === 0
   if (!state.offset) {
     try {
-      const init = await tgApi(cfg.token, 'getUpdates', { timeout: 0 });
+      const init = await updates.poll({ timeout: 0 });
       if (init.ok && Array.isArray(init.result) && init.result.length > 0) {
         state.offset = init.result[init.result.length - 1].update_id + 1;
         saveState(state);
@@ -294,7 +291,7 @@ async function main() {
     watchdogBusy = true;
     try {
       await withUiLock('tg-bridge-watchdog', async () => {
-        const res = await backend.getAppState({ maxElements: 350 });
+        const res = await backend.getAppState();
         const snap = res.snapshot;
         const nodes = parseTree(snap.treeText || '');
         const approval = detectApprovalPrompt(nodes);
@@ -307,9 +304,10 @@ async function main() {
         const lastAt = recentAlerts.get(sig) || 0;
         if (Date.now() - lastAt < 30000) return;
 
+        const button = pickApproveButton(approval.buttons);
         const check = isAutoAllowlisted(contextText);
         if (check.allowed) {
-          await backend.clickElement(approval.buttons[0].index);
+          await backend.clickElement(button.index);
           await sleep(500);
           recentAlerts.set(sig, Date.now());
           log(`Auto-ACC "${winTitle}": ${check.reason}`);
@@ -325,12 +323,11 @@ async function main() {
         // Non-allowlisted -> ask user via Telegram inline buttons
         recentAlerts.set(sig, Date.now());
         const reqId = crypto.randomBytes(4).toString('hex');
-        pendingApprovals.set(reqId, { chatTitle: winTitle, contextText, createdAt: Date.now() });
-        const labels = approval.buttons.map((b) => b.label).join(', ');
+        pendingApprovals.set(reqId, { chatTitle: winTitle, requestId: approval.id, createdAt: Date.now() });
         await sendTg(
           cfg.token,
           cfg.chatId,
-          `🚩 <b>Butuh ACC</b> di <b>${winTitle}</b>\nTombol: [${labels}]\nKonteks: ${contextText.slice(0, 350)}`,
+          `🚩 <b>Butuh ACC</b> di <b>${winTitle}</b>\nACC akan klik: [${button.label}]\nKonteks: ${contextText.slice(0, 350)}`,
           {
             threadId: commandCenterThreadId,
             parseMode: 'HTML',
@@ -470,8 +467,7 @@ async function main() {
       const body = rest.slice(sep + 1).trim();
       await reply(`⏳ Mengirim ke "${tab}"...`);
       try {
-        runGdc(['switch-chat', tab, '--json'], 30000);
-        runGdc(['send', '--json', body], 45000);
+        runGdc(['send', '--to', tab, '--json', '--', body], 90000);
         runGdc(['switch-chat', state.targetChat, '--json'], 30000);
         await reply(`✅ Terkirim ke <b>${tab}</b>.`, { parseMode: 'HTML' });
       } catch (e) {
@@ -483,8 +479,7 @@ async function main() {
     // Plain chat -> forward to state.targetChat, wait for reply, send back!
     await reply(`⏳ Meneruskan ke <b>${state.targetChat}</b>...`, { parseMode: 'HTML' });
     try {
-      runGdc(['switch-chat', state.targetChat, '--json'], 30000);
-      const res = JSON.parse(runGdc(['send', '--wait', '--timeout', '180000', '--json', text], 200000));
+      const res = JSON.parse(runGdc(['send', '--to', state.targetChat, '--wait', '--timeout', '180000', '--json', '--', text], 270000));
       if (res.reply) {
         await reply(res.reply);
       } else {
@@ -530,7 +525,7 @@ async function main() {
 
     try {
       const res = JSON.parse(
-        runGdc(['approve', item.chatTitle, '--yes', '--return-to', state.targetChat, '--json'], 45000)
+        runGdc(['approve', item.chatTitle, '--yes', '--request', item.requestId, '--return-to', state.targetChat, '--json'], 60000)
       );
       await sendTg(
         cfg.token,
@@ -551,11 +546,7 @@ async function main() {
   // Main Telegram long-polling loop
   while (true) {
     try {
-      const resp = await tgApi(cfg.token, 'getUpdates', {
-        offset: state.offset,
-        timeout: 20,
-        allowed_updates: ['message', 'callback_query'],
-      });
+      const resp = await updates.poll({ offset: state.offset, timeout: 20 });
       if (!resp.ok) {
         log(`getUpdates error: ${resp.description || 'unknown'}`);
         await sleep(5000);

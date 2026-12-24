@@ -13,7 +13,9 @@ const PID = 4242;
 const WINDOW_ID = 7;
 
 export class FakeGemini {
-  constructor({ chats = [], open = null, replyAfterMs = 600, renameAfterMs = 200, reply = 'Done.' } = {}) {
+  constructor({ chats = [], open = null, replyAfterMs = 600, renameAfterMs = 200, reply = 'Done.', transcriptLagMs = 0 } = {}) {
+    this.transcriptLagMs = transcriptLagMs;
+    this.lagging = null;
     this.nextId = 1;
     this.chats = chats.map((c) => this.chat(c));
     this.openId = this.chats.find((c) => c.title === open)?.id ?? null;
@@ -40,6 +42,11 @@ export class FakeGemini {
 
   get open() {
     return this.chats.find((c) => c.id === this.openId) || null;
+  }
+
+  /** After a click on another chat the sidebar changes at once, the transcript a moment later. */
+  get shownChat() {
+    return this.lagging && Date.now() < this.lagging.until ? this.lagging.chat : this.open;
   }
 
   find(title) {
@@ -81,8 +88,9 @@ export class FakeGemini {
     if (this.composer) add(2, 'button', 'Send');
     if (open?.state === 'In progress') add(2, 'button', 'Stop response');
     add(2, 'scroll area', '', 'transcript');
-    (open?.turns || []).forEach((t, i) => {
-      const k = `turn:${open.id}:${i}`;
+    const shown = this.shownChat;
+    (shown?.turns || []).forEach((t, i) => {
+      const k = `turn:${shown.id}:${i}`;
       add(3, 'table row', '', k);
       add(4, 'cell', '', `${k}:cell`);
       if (t.role === 'user') add(5, 'heading', t.text, `${k}:text`);
@@ -91,15 +99,15 @@ export class FakeGemini {
         add(5, 'button', 'Copy response', `${k}:copy`);
       }
     });
-    for (const [role, label] of open?.extra || []) add(3, role, label, `extra:${open.id}:${label}`);
-    if (open?.approval) {
-      const k = `approval:${open.id}:${open.approval.context}`;
-      add(3, 'text', open.approval.context, `${k}:text`);
-      for (const b of open.approval.buttons || ['Allow once', 'Always allow', 'Don’t allow']) add(3, 'button', b, `${k}|${b}`);
+    for (const [role, label] of shown?.extra || []) add(3, role, label, `extra:${shown.id}:${label}`);
+    if (shown?.approval) {
+      const k = `approval:${shown.id}:${shown.approval.context}`;
+      add(3, 'text', shown.approval.context, `${k}:text`);
+      for (const b of shown.approval.buttons || ['Allow once', 'Always allow', 'Don’t allow']) add(3, 'button', b, `${k}|${b}`);
     }
-    if (open?.error) {
-      add(3, 'text', open.error, `error:${open.id}`);
-      add(3, 'button', 'Try again', `retry:${open.id}`);
+    if (shown?.error) {
+      add(3, 'text', shown.error, `error:${shown.id}`);
+      add(3, 'button', 'Try again', `retry:${shown.id}`);
     }
     if (this.popover) {
       add(1, 'container', 'popover', 'popover');
@@ -150,6 +158,7 @@ export class FakeGemini {
     this.clicks.push(el.label);
     const [kind, id] = el.key.split(':');
     if (kind === 'chat') {
+      if (this.transcriptLagMs) this.lagging = { chat: this.shownChat, until: Date.now() + this.transcriptLagMs };
       if (this.clickOpensChat) this.openId = Number(id);
       if (this.open?.state === 'Ready') this.open.state = null;
     } else if (el.label === 'New chat') this.openId = null;
@@ -160,7 +169,7 @@ export class FakeGemini {
       this.popover = false;
     } else if (el.label === 'Send') this.submit();
     else if (kind === 'approval') {
-      const c = this.open;
+      const c = this.shownChat;
       this.approved.push({ chat: c.title, context: c.approval.context, button: el.label });
       c.approval = null;
       c.state = null;

@@ -240,6 +240,69 @@ test('spawn then poll --read returns the answer, and the agent ends completed', 
   assert.equal(env.app.open.title, 'Alpha');
 });
 
+test('a chat named by a title it no longer has is followed through its tracked agent', async (t) => {
+  const env = await setup(t, {
+    chats: [ALPHA, { title: 'Final Name', turns: said(['user', 'count to three'], ['assistant', '1 2 3']) }],
+    open: 'Alpha',
+  });
+  env.saveRegistry([agent({ id: 'w1', chatTitle: 'count to three', initialTitle: 'count to three', promptPreview: 'count to three', preExistingTitles: ['Alpha'] })]);
+  const first = await env.ctl('send', '--to', 'count to three', 'and to five');
+  assert.equal(first.json.chatTitle, 'Final Name');
+  env.app.show('Alpha');
+  env.saveRegistry([agent({ id: 'w1', chatTitle: 'count to three', initialTitle: 'count to three', promptPreview: 'count to three', preExistingTitles: ['Alpha'] })]);
+  env.app.clicks = [];
+  const again = await env.ctl('switch-chat', 'count to three');
+  assert.equal(env.app.clicks.length, 1, 'the chat was opened more than once');
+  assert.equal(again.json.switchedTo, 'Final Name');
+  const pending = await env.ctl('switch-chat', '(pending:w1)');
+  assert.equal(pending.json.switchedTo, 'Final Name');
+  assert.equal((await env.ctl('switch-chat', 'something else')).code, 1);
+});
+
+test('a tracked chat is found even when the transcript appears after the sidebar changed', async (t) => {
+  const env = await setup(t, {
+    chats: [ALPHA, { title: 'Final Name', turns: said(['user', 'count to three'], ['assistant', '1 2 3']) }],
+    open: 'Alpha',
+    transcriptLagMs: 2500,
+  });
+  env.saveRegistry([agent({ id: 'w1', chatTitle: 'count to three', initialTitle: 'count to three', promptPreview: 'count to three', preExistingTitles: ['Alpha'] })]);
+  const { json } = await env.ctl('switch-chat', 'count to three');
+  assert.equal(json.switchedTo, 'Final Name');
+});
+
+test('a tracked chat is told apart from another chat with the same title', async (t) => {
+  const twin = (q) => ({ title: 'Twin', turns: said(['user', q], ['assistant', 'ok']) });
+  const env = await setup(t, { chats: [ALPHA, twin('something else'), twin('count to three')], open: 'Alpha', transcriptLagMs: 1200 });
+  env.saveRegistry([agent({ id: 'w1', chatTitle: 'Twin', promptPreview: 'count to three', preExistingTitles: ['Alpha'], status: 'running' })]);
+  const { json } = await env.ctl('agents', '--sync');
+  assert.equal(json.agents[0].status, 'completed');
+  assert.equal(json.agents[0].lastError ?? null, null);
+});
+
+test('approve never takes the previous chat’s card for that of the chat it just opened', async (t) => {
+  const env = await setup(t, {
+    chats: [{ ...ALPHA, approval: { context: 'Run command: delete everything?' } }, { ...BETA, approval: { context: 'Allow access to notes?' } }],
+    open: 'Alpha',
+    transcriptLagMs: 2500,
+  });
+  await env.ctl('approve', 'Beta', '--yes');
+  assert.deepEqual(env.app.approved.map((a) => [a.chat, a.context]), [['Beta', 'Allow access to notes?']]);
+});
+
+test('wait and send read the chat they opened, not the one still on screen', async (t) => {
+  const env = await setup(t, {
+    chats: [ALPHA, { ...BETA, turns: said(['user', 'beta question'], ['assistant', 'beta answer']) }],
+    open: 'Alpha',
+    transcriptLagMs: 2500,
+  });
+  const waited = await env.ctl('wait', 'Beta', '--timeout', '15000');
+  assert.equal(waited.json.reply, 'beta answer');
+  env.app.show('Alpha');
+  env.app.sendWorks = false;
+  const sent = await env.ctl('send', '--to', 'Beta', 'beta question');
+  assert.equal(sent.code, 1, 'the older identical message was taken as proof');
+});
+
 test('a pending agent is found by its prompt, never by position', async (t) => {
   const env = await setup(t, {
     chats: [ALPHA, { title: 'Owner New Chat', turns: said(['user', 'private stuff']) }, { title: 'Mine', turns: said(['user', 'count to three'], ['assistant', '1 2 3']) }],

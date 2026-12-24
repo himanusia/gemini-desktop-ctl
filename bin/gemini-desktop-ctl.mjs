@@ -328,23 +328,52 @@ function findChat(chats, query, { exact = false } = {}) {
   return hits[0];
 }
 
-/** Clicks one sidebar row and waits until Gemini shows it as the open chat. */
-async function openRow(backend, row) {
+const transcriptKey = (nodes) => JSON.stringify(extractConversationTurns(nodes).map((t) => [t.role, t.text]));
+
+/**
+ * Clicks one sidebar row and waits until Gemini shows it as the open chat. The transcript follows a moment
+ * after the sidebar, so callers that go on to read it pass `settle` to wait until the old one is gone.
+ */
+async function openRow(backend, row, { settle = false, nth = 0 } = {}) {
   if (row.selected) return row;
-  await click(backend, row.index);
+  let before = null;
+  if (settle) {
+    before = (await getSnapshot(backend)).nodes;
+    // That read renumbered the elements. `nth` counts among chats with the same title.
+    const fresh = extractSidebarChats(before).filter((c) => sameTitle(c.title, row.title))[nth];
+    if (!fresh) throw new Error(`"${row.title}" is no longer in the sidebar.`);
+    row = fresh;
+  }
+  const { nodes: after } = await click(backend, row.index);
   for (let attempt = 0; attempt < 6; attempt++) {
     await sleep(400);
     const now = (await readSidebar(backend)).chats.find((c) => c.selected);
-    if (now && sameTitle(now.title, row.title)) return now;
+    if (!now || !sameTitle(now.title, row.title)) continue;
+    if (settle) await waitForTranscript(backend, before, after);
+    return now;
   }
   throw new Error(`Clicked "${row.title}" but Gemini did not open it.`);
 }
 
-async function switchToChat(backend, query, opts) {
+async function waitForTranscript(backend, before, nodes) {
+  const oldFirst = extractFirstUserHeading(before);
+  const oldKey = transcriptKey(before);
+  for (let attempt = 0; ; attempt++) {
+    const first = extractFirstUserHeading(nodes);
+    if (first && first !== oldFirst) return;
+    if (attempt === 8) break;
+    await sleep(600);
+    nodes = (await getSnapshot(backend)).nodes;
+  }
+  // Two chats can start with the same message, but they are not the same all the way down.
+  if (transcriptKey(nodes) === oldKey) throw new Error('Gemini still shows the previous chat. Nothing was done.');
+}
+
+async function switchToChat(backend, query, opts = {}) {
   for (let attempt = 0; ; attempt++) {
     const { chats } = await readSidebar(backend);
     try {
-      return await openRow(backend, findChat(chats, query, opts));
+      return await openRow(backend, findChat(chats, query, opts), opts);
     } catch (err) {
       if (attempt > 0 || !isStaleElementError(err)) throw err;
       await sleep(250);
@@ -399,16 +428,29 @@ async function readPinned(backend, pin) {
 async function openPinned(backend, pin) {
   const { chats, openTitle } = await readSidebar(backend);
   if (sameTitle(openTitle, pin.title) || !chats.some((c) => sameTitle(c.title, pin.title))) return readPinned(backend, pin);
-  await switchToChat(backend, pin.title, { exact: true });
-  const seen = await readPinned(backend, pin);
-  // The sidebar switches a moment before the transcript does.
-  if (seen && isPrompt(extractFirstUserHeading(seen.nodes) || '', pin.firstMessage)) return seen;
-  await sleep(500);
+  await switchToChat(backend, pin.title, { exact: true, settle: true });
   return readPinned(backend, pin);
+}
+
+/**
+ * A new chat is first named after its prompt and renamed later, so a caller may hold a title that is gone.
+ * If it belongs to one tracked agent, returns the chat's current title. `stay` leaves that chat open.
+ */
+async function currentTitle(backend, query, { stay = false } = {}) {
+  const { chats } = await readSidebar(backend);
+  if (chats.some((c) => normalizeForMatch(c.title).includes(normalizeForMatch(query)))) return query;
+  const known = loadRegistry().agents.filter((a) =>
+    [a.initialTitle, a.chatTitle, `(pending:${a.id})`].some((title) => title && sameTitle(title, query))
+  );
+  if (known.length !== 1) return query;
+  const { id, namespace = 'default' } = known[0];
+  const agents = await syncAgents(backend, { namespace, find: (a) => a.id === id, stay });
+  return agents.find((a) => a.id === id).chatTitle;
 }
 
 /** Pins the chat that matches `query`, or the open one. */
 async function pinChat(backend, query = null) {
+  if (query) query = await currentTitle(backend, query);
   const { chats, openTitle } = await readSidebar(backend);
   const title = query ? findChat(chats, query).title : openTitle;
   if (!title) throw new Error('No chat is open in Gemini Desktop.');
@@ -521,11 +563,12 @@ function applyRow(agent, row) {
  * twice, is looked up by opening the unclaimed chats and comparing their first message with its prompt.
  * If that does not settle it the agent becomes "missing", so nothing stays "running" forever.
  */
-async function syncAgents(backend, { namespace = 'default', allNamespaces = false, find = isActive } = {}) {
+async function syncAgents(backend, { namespace = 'default', allNamespaces = false, find = isActive, stay = false } = {}) {
   const scope = { namespace, allNamespaces };
   const reg = loadRegistry();
   const { chats, openTitle } = await readSidebar(backend);
-  const rowsOf = (agent) => chats.filter((c) => sameTitle(c.title, agent.chatTitle));
+  const rowsNamed = (title) => chats.filter((c) => sameTitle(c.title, title));
+  const rowsOf = (agent) => rowsNamed(agent.chatTitle);
 
   const lost = [];
   for (const agent of reg.agents.filter((a) => inScope(a, scope))) {
@@ -544,7 +587,7 @@ async function syncAgents(backend, { namespace = 'default', allNamespaces = fals
     const found = new Map(lost.map((a) => [a, []]));
     for (const row of candidates) {
       try {
-        await openRow(backend, row);
+        await openRow(backend, row, { settle: true, nth: rowsNamed(row.title).indexOf(row) });
         const first = extractFirstUserHeading((await getSnapshot(backend)).nodes);
         for (const agent of lost) {
           if (first && agent.promptPreview && isPrompt(first, agent.promptPreview)) found.get(agent).push(row);
@@ -559,7 +602,7 @@ async function syncAgents(backend, { namespace = 'default', allNamespaces = fals
         agent.updatedAt = new Date().toISOString();
       }
     }
-    if (candidates.length > 0) await returnTo(backend, openTitle);
+    if (candidates.length > 0 && !stay) await returnTo(backend, openTitle);
   }
 
   saveRegistry(reg);
@@ -985,7 +1028,7 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
     const query = args.join(' ').trim();
     if (!query) throw new Error('Usage: gemini-desktop-ctl switch-chat "<query>"');
     const result = await withUiLock(`switch-chat:${query}`, async ({ waitedMs }) => {
-      const match = await switchToChat(backend, query);
+      const match = await switchToChat(backend, await currentTitle(backend, query, { stay: true }));
       const outObj = { ok: true, switchedTo: match.title, elementIndex: match.index, waitedMs };
       if (flags['with-history']) {
         await sleep(300);
@@ -1243,7 +1286,7 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
     const sent = await withUiLock('send', async ({ waitedMs }) => {
       let target = null;
       if (flags['new-chat']) await openNewChat(backend, flags.chat ? 'chat' : 'task');
-      else if (flags.to) target = (await switchToChat(backend, flags.to)).title;
+      else if (flags.to) target = (await switchToChat(backend, await currentTitle(backend, flags.to, { stay: true }), { settle: true })).title;
       else target = (await readSidebar(backend)).openTitle;
       if (flags.model) await setModelInternal(backend, flags.model);
       pin = await submitPrompt(backend, prompt, target);

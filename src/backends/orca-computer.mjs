@@ -7,7 +7,7 @@ import path from 'node:path';
 
 const DEFAULT_ORCA_BIN = process.env.ORCA_BIN || '/usr/local/bin/orca';
 const DEFAULT_APP = process.env.GEMINI_DESKTOP_APP || 'com.google.GeminiMacOS';
-const DEFAULT_RPC_TIMEOUT_MS = Number(process.env.GEMINI_CTL_RPC_TIMEOUT_MS || 30000);
+const DEFAULT_RPC_TIMEOUT_MS = Number(process.env.GEMINI_CTL_RPC_TIMEOUT_MS || 60000);
 const DEFAULT_TRANSPORT = (process.env.GEMINI_CTL_TRANSPORT || 'rpc').toLowerCase();
 
 const SECONDARY_WINDOW_TITLE_RE =
@@ -155,12 +155,13 @@ export function pickMainGeminiWindow(windows = []) {
   return scored[0]?.w || null;
 }
 
+/**
+ * Orca works through requests one at a time, so a slow answer usually means a full read is ahead in the queue.
+ * Asking again after a timeout would only make that queue longer.
+ */
 function isRetryableError(err) {
   const msg = String(err?.message || '').toLowerCase();
   return (
-    msg.includes('timeout') ||
-    msg.includes('timed out') ||
-    msg.includes('etimedout') ||
     msg.includes('econnreset') ||
     msg.includes('closed socket') ||
     msg.includes('epipe')
@@ -309,7 +310,7 @@ export class OrcaComputerBackend {
 
   async listWindows() {
     if (this.transport === 'rpc') {
-      return this._callRpcWithRetry('computer.listWindows', { app: this.app }, { timeoutMs: 15000, retries: 1 });
+      return this._callRpcWithRetry('computer.listWindows', { app: this.app }, { retries: 1 });
     }
     return this._runCli('list-windows', ['--app', this.app], { timeoutMs: 15000 });
   }

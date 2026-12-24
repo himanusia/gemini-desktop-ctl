@@ -57,6 +57,8 @@ gemini-desktop-ctl clear-agents --namespace demo --completed-only
 
 Reading the window costs time per element, and a long transcript is most of it: about 6 s for a full read against 0.3 s for the sidebar. Commands read the sidebar where that is enough (`list-chats`, `switch-chat`, `poll`, waiting on a task). `status` and `read-reply` need the transcript, so do not call them in a tight loop. Orca forgets element indexes after about two minutes, so the first command after a pause does one full read.
 
+Orca handles one request at a time. While anything else does a full read, even `list-chats` waits for it, so expect 0.2 to 0.5 s when Orca is free and 5 to 13 s behind a full read, or more when several are queued. A read is given 60 s and is not sent again after a timeout, because that would only make the queue longer.
+
 ## Tests
 
 ```bash

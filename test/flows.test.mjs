@@ -365,6 +365,15 @@ test('an unreadable registry is reported and left alone', async (t) => {
 
 // --- cost -----------------------------------------------------------------
 
+test('a read that waits in Orca’s queue is not sent again', async (t) => {
+  const env = await setup(t, { chats: [ALPHA], open: 'Alpha' });
+  env.app.onCall = (method) => (method === 'computer.getAppState' ? sleep(1500) : null);
+  const res = await env.ctlWith({ GEMINI_CTL_RPC_TIMEOUT_MS: '1000' }, 'list-chats');
+  assert.equal(res.code, 1);
+  assert.match(res.json.error, /timeout/i);
+  assert.equal(env.app.count('computer.getAppState'), 1);
+});
+
 test('watching a long chat reads the sidebar, not the transcript', async (t) => {
   const long = { ...ALPHA, state: 'In progress', turns: Array.from({ length: 200 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', text: `turn ${i}` })) };
   const env = await setup(t, { chats: [long, BETA], open: 'Alpha' });

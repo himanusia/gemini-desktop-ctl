@@ -81,6 +81,7 @@ export async function setup(t, gemini = {}) {
     telegram,
     busPort,
     ctl: (...args) => run('gemini-desktop-ctl.mjs', [...args, '--json']),
+    ctlWith: (extra, ...args) => run('gemini-desktop-ctl.mjs', [...args, '--json'], extra),
     start: (bin) => {
       const child = spawn(process.execPath, [path.join(ROOT, 'bin', bin)], { env, stdio: ['ignore', 'pipe', 'pipe'] });
       children.add(child);

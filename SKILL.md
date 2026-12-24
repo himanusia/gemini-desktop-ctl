@@ -82,6 +82,8 @@ gemini-desktop-ctl clear-agents --namespace review-run --completed-only
 - **Always pass `--namespace <session>` when multiple sessions share the CLI.** UI mutations automatically queue via `~/.config/gemini-desktop-ctl/ui.lock` (only a dead owner loses it), and namespaces keep each session's registry isolated.
 - **Automatic session error recovery.** If Gemini Desktop shows `"Couldn't continue this session"` with a `Try again` button, `wait`, `poll`, and `read` automatically click `Try again` up to `--max-retries 2` (disable with `--no-auto-retry`) and mark the agent `failed` if retries are exhausted. Use `gemini-desktop-ctl retry` to trigger a manual retry on the active chat.
 - **Expect chat auto-renaming.** Gemini Desktop renames new chats shortly after submission. `gemini-desktop-ctl` finds a renamed chat again by comparing its first message with `promptPreview`; if it cannot, the agent becomes `missing`.
+- **The user comes first.** "The user is using Gemini" and "unsent text" mean nothing was sent: try again later, do not work around it. If the result has a `warning` about switching back, tell the user.
+- **Clicks need Gemini on the current macOS Space.** `background_unavailable` means it is on another one. Do not use `--restore-window` without asking; it takes over the screen.
 - **Ambiguous titles fail.** When several chats share a title or match a partial one, nothing is clicked. Pass a longer title.
 - **`send` failing with "not confirmed" does not prove the message was not sent.** Look at the chat before sending again.
 - **`poll` is `ok` only when every tracked agent completed.** Exit codes: 2 awaiting approval, 3 failed or missing, 124 timeout.

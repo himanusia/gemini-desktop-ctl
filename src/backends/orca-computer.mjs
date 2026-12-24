@@ -162,6 +162,7 @@ export function pickMainGeminiWindow(windows = []) {
 function isRetryableError(err) {
   const msg = String(err?.message || '').toLowerCase();
   return (
+    msg.includes('not answering accessibility requests') ||
     msg.includes('econnreset') ||
     msg.includes('closed socket') ||
     msg.includes('epipe')
@@ -228,7 +229,7 @@ export class OrcaComputerBackend {
       } catch (err) {
         lastErr = err;
         if (attempt < retries && isRetryableError(err)) {
-          await sleep(400 * (attempt + 1));
+          await sleep(500 * 2 ** attempt);
           continue;
         }
         throw err;
@@ -326,7 +327,7 @@ export class OrcaComputerBackend {
         return this._callRpcWithRetry(
           'computer.getAppState',
           { ...(await this._targetParams()), noScreenshot: true, ...(rootIndex != null ? { rootElementIndex: rootIndex } : {}) },
-          { retries: 1 }
+          { retries: 3 }
         );
       }
       return this._runCli('get-app-state', [

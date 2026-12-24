@@ -36,9 +36,18 @@ export async function setup(t, gemini = {}) {
   const notifyLog = path.join(dir, 'notify.log');
   const notify = path.join(dir, 'tg-notify');
   fs.writeFileSync(notify, `#!/bin/sh\nprintf '%s\\037' "$@" >> '${notifyLog}'\nprintf '\\036' >> '${notifyLog}'\n`, { mode: 0o755 });
+  // What macOS says about the user: the app in front and the seconds since the last key or click.
+  const desktop = path.join(dir, 'desktop');
+  fs.mkdirSync(desktop);
+  const setUser = ({ front = 'com.example.other', idle = 999 } = {}) => {
+    fs.writeFileSync(path.join(desktop, 'lsappinfo'), `#!/bin/sh\n[ "$1" = front ] && echo ASN:1 || echo '"CFBundleIdentifier"="${front}"'\n`, { mode: 0o755 });
+    fs.writeFileSync(path.join(desktop, 'ioreg'), `#!/bin/sh\necho '  "HIDIdleTime" = ${idle}000000000'\n`, { mode: 0o755 });
+  };
+  setUser();
   const busPort = await freePort();
   const env = {
-    PATH: process.env.PATH,
+    PATH: `${desktop}:${process.env.PATH}`,
+    GEMINI_CTL_USER_WAIT_MS: '1000',
     HOME: dir,
     USER: 'nobody-test',
     ORCA_BIN: '/usr/bin/false',
@@ -78,6 +87,7 @@ export async function setup(t, gemini = {}) {
     dir,
     env,
     app,
+    setUser,
     telegram,
     busPort,
     ctl: (...args) => run('gemini-desktop-ctl.mjs', [...args, '--json']),

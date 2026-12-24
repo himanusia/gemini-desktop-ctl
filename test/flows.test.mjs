@@ -7,6 +7,70 @@ const ALPHA = { title: 'Alpha', turns: said(['user', 'alpha question'], ['assist
 const BETA = { title: 'Beta', turns: said(['user', 'beta question'], ['assistant', 'beta answer']) };
 const agent = (o) => ({ namespace: 'default', status: 'running', preExistingTitles: [], ...o });
 
+// --- sharing the app with its user ----------------------------------------
+
+test('chats are not switched under a user who is typing in Gemini', async (t) => {
+  const env = await setup(t, { chats: [ALPHA, BETA], open: 'Alpha' });
+  env.setUser({ front: 'com.google.GeminiMacOS', idle: 1 });
+  for (const args of [['switch-chat', 'Beta'], ['send', '--to', 'Beta', 'hi'], ['spawn', 'hi'], ['send', 'hi']]) {
+    const res = await env.ctl(...args);
+    assert.equal(res.code, 1, args.join(' '));
+    assert.match(res.json.error, /using Gemini/);
+  }
+  assert.deepEqual(env.app.clicks, []);
+  assert.equal(env.app.composer, '');
+
+  env.setUser({ front: 'com.google.GeminiMacOS', idle: 60 });
+  assert.equal((await env.ctl('switch-chat', 'Beta')).code, 0);
+});
+
+test('a moment without an answer from Gemini does not fail a read or strand the user', async (t) => {
+  const env = await setup(t, { chats: [ALPHA, { ...BETA, approval: { context: 'Allow access to notes?' } }], open: 'Alpha' });
+  const busy = { code: 'action_timeout', message: "'Gemini' is not answering accessibility requests (no reply within 3.0 s); it may be busy or hung." };
+  let reads = 0;
+  let clicksHome = 0;
+  env.app.onCall = (method, p) => {
+    if (method === 'computer.getAppState' && ++reads % 4 === 1) throw busy;
+    if (method === 'computer.click' && env.app.open?.title === 'Beta' && ++clicksHome <= 3) throw busy;
+  };
+  const { json } = await env.ctl('approve', 'Beta', '--return-to-prev');
+  assert.equal(json.status, 'awaiting_confirmation');
+  assert.equal(json.returnedTo, 'Alpha');
+});
+
+test('a command that fails halfway puts the user back', async (t) => {
+  const env = await setup(t, { chats: [ALPHA, BETA], open: 'Alpha' });
+  env.app.sendWorks = false;
+  for (const args of [['send', '--to', 'Beta', 'hi'], ['spawn', 'hi']]) {
+    env.app.composer = '';
+    const res = await env.ctl(...args);
+    assert.equal(res.code, 1);
+    assert.equal(env.app.open?.title, 'Alpha', args[0]);
+  }
+});
+
+test('send does not overwrite a message the user has not sent yet', async (t) => {
+  const env = await setup(t, { chats: [ALPHA], open: 'Alpha' });
+  env.app.composer = 'half a thought';
+  const res = await env.ctl('send', 'my prompt');
+  assert.equal(res.code, 1);
+  assert.match(res.json.error, /unsent/);
+  assert.equal(env.app.composer, 'half a thought');
+});
+
+test('a chat that could not be put back is reported', async (t) => {
+  const env = await setup(t, { chats: [ALPHA, { ...BETA, approval: { context: 'Allow access to notes?' } }], open: 'Alpha' });
+  const peek = await env.ctl('approve', 'Beta', '--return-to-prev');
+  assert.equal(peek.json.returnedTo, 'Alpha');
+  assert.deepEqual(peek.json.parts, ['Allow access to notes?']);
+  assert.deepEqual(env.app.approved, []);
+
+  env.app.refuseChat = 'Alpha'; // e.g. the user moved to another Space meanwhile
+  const stuck = await env.ctl('approve', 'Beta', '--return-to-prev');
+  assert.equal(stuck.json.returnedTo, null);
+  assert.match(stuck.json.warning, /"Alpha"/);
+});
+
 // --- the right chat -------------------------------------------------------
 
 test('switch-chat refuses a title that matches more than one chat', async (t) => {

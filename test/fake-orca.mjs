@@ -157,6 +157,9 @@ export class FakeGemini {
   click(el) {
     this.clicks.push(el.label);
     const [kind, id] = el.key.split(':');
+    if (kind === 'chat' && this.refuseChat && this.find(this.refuseChat).id === Number(id)) {
+      throw { code: 'background_unavailable', message: 'window 7 of Gemini is on another Space; nothing was sent.' };
+    }
     if (kind === 'chat') {
       if (this.transcriptLagMs) this.lagging = { chat: this.shownChat, until: Date.now() + this.transcriptLagMs };
       if (this.clickOpensChat) this.openId = Number(id);

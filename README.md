@@ -6,6 +6,7 @@ High-level, backend-agnostic, concurrency-safe CLI wrapper and skill for orchest
 
 - **Multi-agent orchestration & tracking**: Spawn multiple concurrent Gemini Desktop subagents (`spawn`), sync their live status (`agents --sync`), poll until completion (`poll`), and read clean deduplicated replies (`read`).
 - **Bound to one chat**: `send`, `wait` and `approve` name their chat and check it again before acting. A title that matches several chats is an error, never a guess. `send` succeeds only once the message shows up in the chat.
+- **Shares the app with its user**: Waits, then gives up, instead of switching chats while the user is typing in Gemini. Never overwrites an unsent message. A command that fails puts the user's chat back; if that is not possible, the result has a `warning`.
 - **Self-healing tracker**: Follows renamed chats by comparing the first message with the agent's prompt. An agent whose chat cannot be found becomes `missing` instead of staying `running`.
 - **Concurrency safety across sessions**:
   - Cross-process UI mutex (`~/.config/gemini-desktop-ctl/ui.lock`) with automatic queueing. Only a dead owner's lock is taken over.

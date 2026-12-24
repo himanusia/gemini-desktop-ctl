@@ -228,7 +228,7 @@ export function detectApprovalPrompt(nodes) {
 
   const near = (a, b) => Math.abs(a.pos - b.pos) <= CARD_SPAN;
   const first = buttons.find((b) => b.allow && buttons.some((d) => !d.allow && near(b, d)));
-  if (!first) return { pending: false, id: null, context: '', buttons: [], denyButtons: [] };
+  if (!first) return { pending: false, id: null, context: '', parts: [], buttons: [], denyButtons: [] };
 
   const card = buttons.filter((b) => near(b, first));
   const start = card[0].pos;
@@ -248,6 +248,7 @@ export function detectApprovalPrompt(nodes) {
     pending: true,
     id: createHash('sha256').update(JSON.stringify([asked, card.map((b) => b.label)])).digest('hex').slice(0, 12),
     context: asked.map((s) => (s.length > 200 ? `${s.slice(0, 200)}…` : s)).join(' — '),
+    parts: asked,
     buttons: pick(true),
     denyButtons: pick(false),
   };

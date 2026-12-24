@@ -26,6 +26,12 @@ test('recorded window: sidebar rows carry a title and a state', () => {
   assert.ok(chats.every((c) => !/in progress|needs attention/i.test(c.title)));
 });
 
+test('an approval keeps its texts apart and whole, so a rule can check all of them', () => {
+  const long = `echo ${'x'.repeat(300)}; rm -rf ~`;
+  const a = p.detectApprovalPrompt(p.parseTree(['0 text Run Command', `1 text ${long}`, '2 button Allow once', '3 button Don’t allow'].join('\n')));
+  assert.deepEqual(a.parts, ['Run Command', long]);
+});
+
 test('all three sidebar badges are split from the title', () => {
   const chats = p.extractSidebarChats(
     p.parseTree(['0 list Sidebar', '\t1 button All', '\t2 button One, In progress', '\t3 button Two, Needs attention', '\t4 button Three, Ready', '\t5 button Four, five'].join('\n'))

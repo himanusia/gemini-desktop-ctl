@@ -76,3 +76,21 @@ test('an answer that mentions a rate limit is not an error', () => {
   assert.equal(p.detectSessionError(tree(`text ${'How a rate limit works in detail. '.repeat(10)}`)).hasError, false);
   assert.equal(p.detectSessionError(tree('text Something went wrong', 'button Try again')).hasError, true);
 });
+
+test('a card with Malay buttons is a permission card, and the smallest grant is picked', () => {
+  const card = p.detectApprovalPrompt(
+    p.parseTree(
+      [
+        '0 container Let Gemini run this task on a remote computer with network access?',
+        '\t1 heading Let Gemini run this task on a remote computer with network access?',
+        '\t2 text python3 a.py',
+        '\t3 button Jangan benarkan',
+        '\t4 button Benarkan untuk sembang ini',
+        '\t5 button Benarkan satu kali',
+      ].join('\n')
+    )
+  );
+  assert.equal(card.pending, true);
+  assert.equal(p.pickApproveButton(card.buttons).label, 'Benarkan satu kali');
+  assert.equal(card.denyButtons[0].label, 'Jangan benarkan');
+});

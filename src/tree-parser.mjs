@@ -33,9 +33,9 @@ const ROLE_PREFIXES = [
   'menu',
 ];
 
-const APPROVAL_BUTTON_RE = /^(accept|approve|approve & continue|allow|allow once|allow always|always allow|allow for (this )?(chat|thread)|allow access|confirm|connect|grant access|connect folder|run command|yes, allow|izinkan|izinkan sekali|izinkan selalu|setujui|jalankan|hubungkan|konfirmasi)$/i;
-const ALLOW_ONCE_RE = /\b(once|sekali)\b/i;
-const ALLOW_FOREVER_RE = /\b(always|selalu|for (this )?(chat|thread))\b/i;
+const APPROVAL_BUTTON_RE = /^(accept|approve|approve & continue|allow|allow once|allow always|always allow|allow for (this )?(chat|thread)|allow access|confirm|connect|grant access|connect folder|run command|yes, allow|izinkan|izinkan (satu kali|sekali|selalu)|selalu izinkan|izinkan untuk (chat|percakapan) ini|benarkan|benarkan (satu kali|sekali)|sentiasa benarkan|benarkan untuk (sembang|perbualan) ini|setujui|jalankan|hubungkan|konfirmasi)$/i;
+const ALLOW_ONCE_RE = /\b(once|sekali|satu kali)\b/i;
+const ALLOW_FOREVER_RE = /\b(always|selalu|sentiasa|for (this )?(chat|thread)|untuk (chat|percakapan|sembang|perbualan) ini)\b/i;
 
 export function parseTree(treeText = '') {
   const nodes = [];
@@ -164,7 +164,7 @@ export function isGenerating(nodes) {
 const SESSION_ERROR_TEXT_RE = /(couldn[’']t continue this session|session ended unexpectedly|something went wrong|restart the conversation from an earlier message|rate limit|quota exceeded)/i;
 const RETRY_BUTTON_RE = /^(try again|retry)$/i;
 const GO_BACK_BUTTON_RE = /^go back$/i;
-const DENY_BUTTON_RE = /^(deny|reject|decline|cancel|not now|don['’]t allow|do not allow|dismiss|tolak|batal|jangan izinkan)$/i;
+const DENY_BUTTON_RE = /^(deny|reject|decline|cancel|not now|don['’]t allow|do not allow|dismiss|tolak|batal|jangan izinkan|jangan benarkan)$/i;
 const CHROME_BUTTON_RE = /^(new chat|chat|task|send|send message|submit|stop response|try again|retry|go back|all|filter chats|more actions|share conversation|overview panel|remove from toolbar|copy|good response|bad response|regenerate|edit|close|back|next|previous|settings|preferences|help|attach|upload|add files|microphone|voice|choose model)/i;
 
 export function detectSessionError(nodes) {

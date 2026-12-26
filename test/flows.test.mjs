@@ -88,6 +88,19 @@ test('switch-chat refuses a title that matches more than one chat', async (t) =>
   assert.equal(env.app.open.title, 'Report June');
 });
 
+test('approve opens the twin that waits, and only when one of them does', async (t) => {
+  const waiting = { title: 'Twin', state: 'Needs attention', approval: { context: 'Allow access to notes?' } };
+  const env = await setup(t, { chats: [ALPHA, { title: 'Twin' }, waiting], open: 'Alpha' });
+  const peek = await env.ctl('approve', 'Twin');
+  assert.equal(peek.json.status, 'awaiting_confirmation');
+  assert.deepEqual(peek.json.parts, ['Allow access to notes?']);
+  const yes = await env.ctl('approve', 'Twin', '--yes', '--request', peek.json.request);
+  assert.equal(yes.json.status, 'approved');
+
+  const both = await setup(t, { chats: [ALPHA, waiting, { ...waiting }], open: 'Alpha' });
+  assert.match((await both.ctl('approve', 'Twin')).json.error, /ambiguous/);
+});
+
 test('switch-chat fails when Gemini does not actually open the chat', async (t) => {
   const env = await setup(t, { chats: [ALPHA, BETA], open: 'Alpha' });
   env.app.clickOpensChat = false;

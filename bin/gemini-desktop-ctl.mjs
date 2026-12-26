@@ -459,6 +459,10 @@ async function readPinned(backend, pin) {
 /** Like readPinned, but opens the chat first if needed. The caller puts the previous chat back. */
 async function openPinned(backend, pin) {
   const { chats, openTitle } = await readSidebar(backend);
+  if (pin.nth !== undefined && !pin.firstMessage) {
+    await openRow(backend, chats.filter((c) => sameTitle(c.title, pin.title))[pin.nth], { settle: true, nth: pin.nth });
+    return readPinned(backend, pin);
+  }
   if (sameTitle(openTitle, pin.title) || !chats.some((c) => sameTitle(c.title, pin.title))) return readPinned(backend, pin);
   await switchToChat(backend, pin.title, { exact: true, settle: true });
   return readPinned(backend, pin);
@@ -481,9 +485,13 @@ async function currentTitle(backend, query, { stay = false } = {}) {
 }
 
 /** Pins the chat that matches `query`, or the open one. */
-async function pinChat(backend, query = null) {
+async function pinChat(backend, query = null, { waiting = false } = {}) {
   if (query) query = await currentTitle(backend, query);
   const { chats, openTitle } = await readSidebar(backend);
+  // Of several chats with this title, `waiting` means the only one that waits for the user.
+  const twins = waiting && query ? chats.filter((c) => sameTitle(c.title, query)) : [];
+  const flagged = twins.filter((c) => c.state === 'needs_attention');
+  if (twins.length > 1 && flagged.length === 1) return { title: flagged[0].title, firstMessage: null, nth: twins.indexOf(flagged[0]) };
   const title = query ? findChat(chats, query).title : openTitle;
   if (!title) throw new Error('No chat is open in Gemini Desktop.');
   return { title, firstMessage: null };
@@ -704,10 +712,20 @@ async function clickApproval(backend, pin, requestId) {
   const approval = detectApprovalPrompt(seen.nodes);
   if (!approval.pending) return { clicked: null, status: 'no_approval_pending' };
   if (requestId && approval.id !== requestId) return { clicked: null, status: 'request_changed' };
-  const clicked = pickApproveButton(approval.buttons);
+  let clicked = pickApproveButton(approval.buttons);
   await click(backend, clicked.index);
-  await sleep(600);
-  return { clicked, status: 'approved' };
+  // Gemini sometimes swallows the click, so "approved" is only said once the card is gone.
+  for (let attempt = 0; attempt < 6; attempt++) {
+    await sleep(attempt === 0 ? 600 : 1200);
+    const now = await readPinned(backend, pin);
+    const left = now && detectApprovalPrompt(now.nodes);
+    if (!left?.pending || left.id !== approval.id) return { clicked, status: 'approved' };
+    if (attempt === 2) {
+      clicked = pickApproveButton(left.buttons);
+      await click(backend, clicked.index);
+    }
+  }
+  return { clicked: null, status: 'click_ignored' };
 }
 
 /** Asks the owner on Telegram, without holding the UI lock, then clicks what they were shown. */
@@ -1011,14 +1029,18 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
     };
     const seen = await withUiLock(`approve:${chatQuery || 'active'}`, async ({ waitedMs }) => {
       userChat = (await readSidebar(backend)).openTitle;
-      pin = await pinChat(backend, chatQuery);
+      pin = await pinChat(backend, chatQuery, { waiting: true });
       if (flags.yes) {
         const { clicked, status } = await clickApproval(backend, pin, flags.request);
         return { ok: Boolean(clicked), action: 'approve', ...(clicked ? { decision: 'approve' } : {}), status, clicked, waitedMs };
       }
       const chat = await openPinned(backend, pin);
       const approval = chat && detectApprovalPrompt(chat.nodes);
-      if (!approval?.pending) return { ok: false, action: 'approve', status: chat ? 'no_approval_pending' : 'chat_not_open', waitedMs };
+      if (!approval?.pending) {
+        const broken = chat && detectSessionError(chat.nodes);
+        if (broken?.hasError) return { ok: false, action: 'approve', status: 'session_error', error: broken.message, waitedMs };
+        return { ok: false, action: 'approve', status: chat ? 'no_approval_pending' : 'chat_not_open', waitedMs };
+      }
       return { ok: true, action: 'approve', status: 'awaiting_confirmation', approval, waitedMs };
     }).catch(async (err) => {
       await goBack();

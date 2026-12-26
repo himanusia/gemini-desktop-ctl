@@ -101,6 +101,17 @@ test('approve opens the twin that waits, and only when one of them does', async 
   assert.match((await both.ctl('approve', 'Twin')).json.error, /ambiguous/);
 });
 
+test('"Title#2" picks one of several chats with the same title', async (t) => {
+  const twin = (note) => ({ title: 'Twin', state: 'Needs attention', approval: { context: `Allow access to ${note}?` }, turns: [{ role: 'user', text: note }] });
+  const env = await setup(t, { chats: [ALPHA, twin('first'), twin('second')], open: 'Alpha' });
+  assert.match((await env.ctl('approve', 'Twin')).json.error, /ambiguous/);
+  const peek = await env.ctl('approve', 'Twin#2');
+  assert.equal(peek.json.parts.at(-1), 'Allow access to second?');
+  const other = await env.ctl('approve', 'Twin#1');
+  assert.equal(other.json.parts.at(-1), 'Allow access to first?');
+  assert.match((await env.ctl('switch-chat', 'Twin#3')).json.error, /No sidebar chat matched/);
+});
+
 test('switch-chat fails when Gemini does not actually open the chat', async (t) => {
   const env = await setup(t, { chats: [ALPHA, BETA], open: 'Alpha' });
   env.app.clickOpensChat = false;

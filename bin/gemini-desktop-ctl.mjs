@@ -320,6 +320,15 @@ function sameTitle(a, b) {
   return normalizeForMatch(a) === normalizeForMatch(b);
 }
 
+/** "Title#2" names the second chat from the top with exactly that title; null when it names no such chat. */
+function pickTwin(chats, query) {
+  const [, title, n] = String(query).match(/^(.+)#(\d+)$/) || [];
+  if (!title || chats.some((c) => sameTitle(c.title, query))) return null;
+  const nth = Number(n) - 1;
+  const row = chats.filter((c) => sameTitle(c.title, title))[nth];
+  return row ? { row, nth } : null;
+}
+
 /** Exactly one chat, or an error. Guessing between two would put a message or an approval in the wrong one. */
 function findChat(chats, query, { exact = false } = {}) {
   let hits = chats.filter((c) => sameTitle(c.title, query));
@@ -328,7 +337,7 @@ function findChat(chats, query, { exact = false } = {}) {
   }
   if (hits.length === 0) throw new Error(`No sidebar chat matched "${query}".`);
   if (hits.length > 1) {
-    throw new Error(`"${query}" is ambiguous, ${hits.length} chats match: ${hits.map((c) => `"${c.title}"`).join(', ')}. Nothing was clicked.`);
+    throw new Error(`"${query}" is ambiguous, ${hits.length} chats match: ${hits.map((c) => `"${c.title}"`).join(', ')}. Nothing was clicked. For equal titles use "Title#1" (top one), "Title#2".`);
   }
   return hits[0];
 }
@@ -383,6 +392,8 @@ async function switchToChat(backend, query, opts = {}) {
   for (let attempt = 0; ; attempt++) {
     const { chats } = await readSidebar(backend);
     try {
+      const twin = pickTwin(chats, query);
+      if (twin) return await openRow(backend, twin.row, { ...opts, settle: true, nth: twin.nth });
       return await openRow(backend, findChat(chats, query, opts), opts);
     } catch (err) {
       if (attempt > 0 || !isStaleElementError(err)) throw err;
@@ -486,6 +497,8 @@ async function currentTitle(backend, query, { stay = false } = {}) {
 
 /** Pins the chat that matches `query`, or the open one. */
 async function pinChat(backend, query = null, { waiting = false } = {}) {
+  const picked = query && pickTwin((await readSidebar(backend)).chats, query);
+  if (picked) return { title: picked.row.title, firstMessage: null, nth: picked.nth };
   if (query) query = await currentTitle(backend, query);
   const { chats, openTitle } = await readSidebar(backend);
   // Of several chats with this title, `waiting` means the only one that waits for the user.

@@ -70,5 +70,5 @@ The tests run the real CLI against a fake Gemini and a fake Telegram. They touch
 
 ## Notes & Limitations
 
-- **Native `NSMenu` / right-click avoidance**: `gemini-desktop-ctl` intentionally avoids sending background right-clicks or opening native macOS `NSMenu` popups (such as toolbar `More actions`), because background AppKit menus can block manual pointer input. Use `rename-agent` for local tracker aliases.
+- **Folders and titles up front**: `spawn --folder <path>` (repeatable) picks folders the user has connected before, so no permission card comes up; unknown ones are returned as `missingFolders`. `spawn --title` and `rename-chat` use the chat's `More actions` menu through macOS accessibility, so the calling process needs that permission.
 - **Skill support**: Includes `SKILL.md` for direct installation as a Gemini skill.

@@ -473,3 +473,26 @@ test('watching a long chat reads the sidebar, not the transcript', async (t) => 
   await env.ctl('list-chats');
   assert.equal(env.app.count('computer.getAppState', true), 0, 'the index cache carries over between commands');
 });
+
+test('spawn connects known folders before the message and gives the chat its own title', async (t) => {
+  const env = await setup(t, { chats: [ALPHA], open: 'Alpha', replyAfterMs: 4000 });
+  env.app.known = ['~/work/other', '~/work/a', '/opt/b'];
+  const { json } = await env.ctl('spawn', '--name', 'w1', '--title', 'unit 3', '--folder', '~/work/a', '--folder', '/opt/b', '--folder', '/opt/new', 'count to three', '--return-to-prev');
+  assert.deepEqual(env.app.folders, ['~/work/a', '/opt/b']);
+  assert.deepEqual(json.missingFolders, ['/opt/new']);
+  assert.equal(json.agent.chatTitle, 'unit 3', json.renameError);
+  assert.equal(json.agent.status, 'running');
+  assert.ok(env.app.find('unit 3'));
+  assert.equal(env.app.open.title, 'Alpha');
+});
+
+test('rename-chat refuses a taken title and leaves the box closed when it fails', async (t) => {
+  const env = await setup(t, { chats: [ALPHA, BETA], open: 'Alpha' });
+  assert.equal((await env.ctl('rename-chat', 'Beta', 'Alpha')).code, 1);
+  assert.equal((await env.ctl('rename-chat', 'Beta', 'Gamma', '--return-to-prev')).json.title, 'Gamma');
+  env.app.renameShows = 'Someone else';
+  assert.match((await env.ctl('rename-chat', 'Gamma', 'Delta', '--return-to-prev')).json.error, /Someone else/);
+  assert.equal(env.app.renaming, null);
+  assert.deepEqual(env.app.chats.map((c) => c.title), ['Alpha', 'Gamma']);
+  assert.equal(env.app.open.title, 'Alpha');
+});

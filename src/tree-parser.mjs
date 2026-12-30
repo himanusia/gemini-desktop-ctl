@@ -219,6 +219,7 @@ const CARD_SPAN = 8;
 export function detectApprovalPrompt(nodes) {
   const sidebar = getSidebarIndexRange(nodes);
   const buttons = [];
+  if (nodes.some((n) => n.role === 'heading' && /^rename this chat$/i.test(n.label))) nodes = []; // its Confirm and Cancel are no request
   nodes.forEach((n, pos) => {
     if (n.role !== 'button' || (sidebar.start !== -1 && pos >= sidebar.start && pos <= sidebar.end)) return;
     const label = n.label.split(',')[0].trim();

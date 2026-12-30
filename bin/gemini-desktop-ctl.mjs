@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn as spawnProcess } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -82,7 +82,8 @@ function parseArgs(argv) {
       if (!next || next.startsWith('--')) {
         flags[key] = true;
       } else {
-        flags[key] = next;
+        // `--folder` may be given more than once.
+        flags[key] = key === 'folder' && flags.folder ? [flags.folder, next].flat() : next;
         i++;
       }
     } else {
@@ -525,6 +526,91 @@ async function openNewChat(backend, mode) {
   return { ...(await ensureNewChatMode(backend, mode)), clickedElement: btn.index };
 }
 
+/** Clicks something that opens a menu. The click itself is not answered while the menu is open. */
+async function clickMenuButton(backend, index) {
+  await click(backend, index).catch((err) => {
+    if (!/action_timeout/.test(err.message)) throw err;
+  });
+  await sleep(400);
+  return getSnapshot(backend);
+}
+
+const expandHome = (p) => path.resolve(p.replace(/^~(?=\/|$)/, os.homedir()));
+
+/**
+ * Connects folders to the new chat that is open, before its first message, so Gemini does not have to ask. Only
+ * folders the user has connected before are in Gemini's menu; the others are returned, and Gemini asks for those.
+ */
+async function connectFolders(backend, folders) {
+  const missing = [];
+  for (const folder of folders.map(expandHome)) {
+    const { nodes } = await getSnapshot(backend);
+    // "Folders" while there are none, else the name of the first one, right after its "Remove".
+    const removeAt = nodes.findIndex((n, i) => n.role === 'button' && /^remove\b/i.test(n.label) && nodes[i + 1]?.role === 'button');
+    const button = nodes.find((n) => n.role === 'button' && /^folders\b/i.test(n.label)) || nodes[removeAt + 1];
+    if (!button || (removeAt === -1 && !/^folders\b/i.test(button.label))) throw new Error('Could not find the "Folders" button of the new chat. Nothing was sent.');
+    const menu = await clickMenuButton(backend, button.index);
+    const item = menu.nodes.find((n) => n.role === 'menu' && expandHome(n.label.match(/, Value: ([~/][^\n]*?)(, Secondary Actions:.*)?$/)?.[1] || '/') === folder);
+    if (item) await clickMenuButton(backend, item.index);
+    else missing.push(folder);
+    if (!item || (await getSnapshot(backend)).nodes.some((n) => n.role === 'menu' && /^item\b/.test(n.label))) await backend.pressKey('Escape');
+    await sleep(300);
+  }
+  return missing;
+}
+
+const MENU_SCRIPT = (body) => `with timeout of 20 seconds
+tell application "System Events" to tell process "Gemini"
+set b to first UI element of toolbar 1 of window 1 whose description is "More actions"
+${body}
+end tell
+end timeout`;
+
+/** Gives the pinned chat a new title through its "More actions" menu, which only macOS accessibility can reach. */
+async function renameChat(backend, pin, title) {
+  const osascript = (body) => ['-e', MENU_SCRIPT(body)];
+  if (!(await openPinned(backend, pin))) throw new Error(`"${pin.title}" is not open. Nothing was renamed.`);
+  await waitForUser();
+  // Opening the menu is only answered once it closes again.
+  spawnProcess('osascript', osascript('perform action "AXPress" of b'), { stdio: 'ignore' }).on('error', () => {});
+  let sheet = null;
+  try {
+    for (let attempt = 0; ; attempt++) {
+      await sleep(500);
+      try {
+        execFileSync('osascript', osascript('perform action "AXPress" of (menu item "Rename" of menu 1 of b)'), { stdio: 'pipe', timeout: 25000 });
+        break;
+      } catch (err) {
+        if (attempt === 4) throw new Error(`Could not choose "Rename": ${String(err.stderr || err.message).trim().slice(0, 200)}`);
+      }
+    }
+    const field = (nodes) => nodes.find((n) => n.role === 'text field' && /^rename this chat/i.test(n.label));
+    const value = (node) => node?.label.replace(/^.*?Value: ?/, '').replace(/, Secondary Actions:.*$/, '');
+    for (let attempt = 0; attempt < 8 && !sheet; attempt++) {
+      await sleep(400);
+      sheet = field((await getSnapshot(backend)).nodes);
+    }
+    if (!sheet) throw new Error('The rename box did not open.');
+    // A long first title is cut in the sidebar and a little later in the box.
+    const [shown, full] = [pin.title.replace(/…$/, ''), value(sheet)].map(normalizeForMatch);
+    if (pin.title.endsWith('…') ? !full.startsWith(shown) : full !== shown) throw new Error(`The rename box is for "${value(sheet)}", not "${pin.title}".`);
+    const { nodes } = parseWindow((await backend.setValue(sheet.index, title)).snapshot);
+    if (!sameTitle(value(field(nodes)), title)) throw new Error('The new title did not get into the rename box.');
+    await click(backend, nodes.find((n) => n.role === 'button' && /^confirm\b/i.test(n.label)).index);
+  } catch (err) {
+    // Escape closes the menu, but not the box.
+    const { nodes } = await getSnapshot(backend).catch(() => ({ nodes: [] }));
+    const cancel = nodes.find((n) => /^rename this chat/i.test(n.label)) && nodes.find((n) => n.role === 'button' && /^cancel\b/i.test(n.label));
+    await (cancel ? click(backend, cancel.index) : backend.pressKey('Escape')).catch(() => {});
+    throw err;
+  }
+  for (let attempt = 0; attempt < 10; attempt++) {
+    await sleep(500);
+    if (sameTitle((await readSidebar(backend)).openTitle, title)) return title;
+  }
+  throw new Error(`Gemini did not take the new title "${title}".`);
+}
+
 /** What Gemini shows in an empty message box. */
 const PLACEHOLDER_RE = /^(what[’']s next\?|(describe|assign) (a|your) task|ask gemini)?$/i;
 
@@ -881,7 +967,8 @@ Diagnostics & Single-Chat Commands:
   gemini-desktop-ctl approve ["<title>"] [--yes [--request <id>] | --tg-confirm] [--return-to "<title>" | --return-to-prev] [--json]
 
 Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Isolation + Self-Healing Tracker):
-  gemini-desktop-ctl spawn [--namespace <ns>] [--name <id>] [--model <name>] "<prompt>" [--return-to-prev] [--json]
+  gemini-desktop-ctl spawn [--namespace <ns>] [--name <id>] [--title "<title>"] [--folder <path>]... [--model <name>] "<prompt>" [--return-to-prev] [--json]
+  gemini-desktop-ctl rename-chat "<title>" "<new title>" [--return-to-prev] [--json]
   gemini-desktop-ctl agents [--namespace <ns> | --all-namespaces] [--sync] [--json]
   gemini-desktop-ctl rename-agent <old-id> <new-id> [--namespace <ns>] [--json]
   gemini-desktop-ctl poll [<id> | --all] [--namespace <ns>] [--timeout <ms>] [--read] [--notify-approval | --tg-confirm] [--notify-done] [--topic "<name>"] [--return-to "<title>"] [--json]
@@ -1149,6 +1236,31 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
     return;
   }
 
+  if (command === 'rename-chat') {
+    const [query, title] = args;
+    if (!query || !title) throw new Error('Usage: gemini-desktop-ctl rename-chat "<title>" "<new title>" [--return-to-prev]');
+    const res = await withUiLock(`rename-chat:${query}`, async ({ waitedMs }) => {
+      const { openTitle, chats } = await readSidebar(backend);
+      if (chats.some((c) => sameTitle(c.title, title))) throw new Error(`There already is a chat "${title}".`);
+      const pin = await pinChat(backend, query);
+      const from = pin.title;
+      try {
+        await renameChat(backend, pin, title);
+      } finally {
+        if (flags['return-to-prev'] && !sameTitle(openTitle, from)) await returnTo(backend, openTitle);
+      }
+      const reg = loadRegistry();
+      const mine = reg.agents.filter((a) => sameTitle(a.chatTitle, from));
+      if (mine.length === 1) {
+        mine[0].chatTitle = title;
+        saveRegistry(reg);
+      }
+      return { from, title, waitedMs };
+    });
+    out({ ok: true, action: 'rename-chat', ...res }, asJson);
+    return;
+  }
+
   if (command === 'rename-agent') {
     const [oldId, newId] = args;
     if (!oldId || !newId) throw new Error('Usage: gemini-desktop-ctl rename-agent <old-id> <new-id> [--namespace <ns>]');
@@ -1185,6 +1297,7 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
       const modelUsed = flags.model
         ? (await setModelInternal(backend, flags.model)).currentModel
         : findModelButton((await getSnapshot(backend)).nodes)?.currentModel || null;
+      const missingFolders = flags.folder ? await connectFolders(backend, [flags.folder].flat()) : [];
       let { title } = await submitPrompt(backend, prompt, null);
 
       // The message is in the new chat. Gemini names it a little later; without a name the next sync finds it by prompt.
@@ -1200,13 +1313,25 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
         await sleep(800);
       }
 
+      // The task already runs, so a title that did not work out is reported and no reason to fail.
+      const initialTitle = title;
+      let renameError;
+      if (flags.title && title) {
+        try {
+          title = await renameChat(backend, { title, firstMessage: prompt }, flags.title);
+          row = (await readSidebar(backend)).chats.find((c) => c.selected) || row;
+        } catch (err) {
+          renameError = err.message;
+        }
+      }
+
       const record = upsertAgent(
         {
           id,
           namespace,
           model: modelUsed,
           sidebarIndex: title ? row?.index ?? null : null,
-          initialTitle: title,
+          initialTitle,
           chatTitle: title || `(pending:${id})`,
           preExistingTitles: beforeChats.map((c) => c.title),
           promptPreview: prompt.slice(0, 400),
@@ -1219,7 +1344,7 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
       );
 
       const returnedTo = flags['return-to-prev'] ? await returnTo(backend, prevChat) : null;
-      return { ok: true, agent: record, waitedMs, returnedTo };
+      return { ok: true, agent: record, waitedMs, returnedTo, ...(missingFolders.length && { missingFolders }), ...(renameError && { renameError }) };
     });
 
     out(result, asJson);

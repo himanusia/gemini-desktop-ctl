@@ -34,6 +34,10 @@ export class FakeGemini {
     this.nodesRead = 0;
     this.onCall = null;
     this.sessions = new Map();
+    this.known = []; // folders in the Folders menu
+    this.folders = [];
+    this.folderMenu = false;
+    this.renaming = null; // what is in the rename box
   }
 
   chat({ title, state = null, turns = [], approval = null, error = null, extra = [] }) {
@@ -84,7 +88,10 @@ export class FakeGemini {
     if (!open) {
       for (const m of ['Chat', 'Task']) add(2, 'button', m, `mode:${m}`, this.mode === m.toLowerCase() ? ['selected'] : []);
     }
+    if (this.folders.length) add(2, 'button', 'Remove, Secondary Actions: Remove', 'unfolder');
+    if (!open || this.folders.length) add(2, 'button', this.folders.length ? path.basename(this.folders[0]) : 'Folders', 'folders');
     add(2, 'button', `${this.model}, Choose model`, 'model');
+    if (this.folderMenu) for (const f of this.known) add(3, 'menu item', `${path.basename(f)}, Value: ${f}`, `folder:${f}`);
     if (this.composer) add(2, 'button', 'Send');
     if (open?.state === 'In progress') add(2, 'button', 'Stop response');
     add(2, 'scroll area', '', 'transcript');
@@ -108,6 +115,12 @@ export class FakeGemini {
     if (shown?.error) {
       add(3, 'text', shown.error, `error:${shown.id}`);
       add(3, 'button', 'Try again', `retry:${shown.id}`);
+    }
+    if (this.renaming !== null) {
+      add(1, 'sheet', '', 'sheet');
+      add(2, 'text field', `Rename this chat, Value: ${this.renaming}`, 'rename', ['settable']);
+      add(2, 'button', 'Cancel');
+      add(2, 'button', 'Confirm');
     }
     if (this.popover) {
       add(1, 'container', 'popover', 'popover');
@@ -166,7 +179,17 @@ export class FakeGemini {
       if (this.open?.state === 'Ready') this.open.state = null;
     } else if (el.label === 'New chat') this.openId = null;
     else if (kind === 'mode') this.mode = id.toLowerCase();
-    else if (kind === 'model') this.popover = !this.popover;
+    else if (kind === 'folders') {
+      this.folderMenu = true;
+      throw { code: 'action_timeout', message: 'the app did not answer' };
+    } else if (kind === 'folder') {
+      this.folders.push(id);
+      this.folderMenu = false;
+    } else if (el.label === 'Cancel') this.renaming = null;
+    else if (el.label === 'Confirm') {
+      this.open.title = this.renaming;
+      this.renaming = null;
+    } else if (kind === 'model') this.popover = !this.popover;
     else if (kind === 'pick') {
       this.model = id;
       this.popover = false;
@@ -211,16 +234,17 @@ export class FakeGemini {
   async handle(method, p) {
     this.calls.push({ method, root: p?.rootElementIndex ?? null });
     await this.onCall?.(method, p, this.calls.length);
+    if (method === 'test.rename') return void (this.renaming = this.renameShows || this.open.title);
     if (method === 'status.get') return { appVersion: 'test' };
     if (method === 'computer.listWindows') return { windows: [{ id: WINDOW_ID, title: 'Gemini', width: 1800, height: 1130 }] };
     if (method === 'computer.getAppState') return this.read(p.session, p.rootElementIndex);
     if (method === 'computer.click') this.click(this.target(p.session, p.elementIndex));
     else if (method === 'computer.setValue') {
-      this.target(p.session, p.elementIndex);
-      this.composer = p.value;
+      if (this.target(p.session, p.elementIndex).key === 'rename') this.renaming = p.value;
+      else this.composer = p.value;
     } else if (method === 'computer.pasteText') this.composer += p.text;
     else if (method === 'computer.pressKey') {
-      if (p.key === 'Escape') this.popover = false;
+      if (p.key === 'Escape') Object.assign(this, { popover: false, folderMenu: false });
       if (p.key === 'Return') this.submit();
     } else throw { code: 'unsupported', message: method };
     return this.read(p.session);

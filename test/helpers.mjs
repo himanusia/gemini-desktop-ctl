@@ -44,6 +44,8 @@ export async function setup(t, gemini = {}) {
     fs.writeFileSync(path.join(desktop, 'ioreg'), `#!/bin/sh\necho '  "HIDIdleTime" = ${idle}000000000'\n`, { mode: 0o755 });
   };
   setUser();
+  // Choosing "Rename" in the chat's menu opens the box in the fake Gemini.
+  fs.writeFileSync(path.join(desktop, 'osascript'), `#!/bin/sh\ncase "$2" in *'"Rename"'*) printf '{"id":1,"method":"test.rename"}\\n' | nc -U '${path.join(dir, 'orca.sock')}';; esac\n`, { mode: 0o755 });
   const busPort = await freePort();
   const env = {
     PATH: `${desktop}:${process.env.PATH}`,

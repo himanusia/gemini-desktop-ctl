@@ -1340,7 +1340,12 @@ Multi-Agent Orchestration Commands (Concurrency-Safe via UI Lock + Namespace Iso
       let renameError;
       if (flags.title && title) {
         try {
-          title = await renameChat(backend, { title, firstMessage: prompt }, flags.title);
+          title = await renameChat(backend, { title, firstMessage: prompt }, flags.title).catch(async (err) => {
+            // Gemini may give the chat its own name just before the box opens. The first message still tells whose chat it is.
+            const { openTitle } = await readSidebar(backend);
+            if (!openTitle || sameTitle(openTitle, title)) throw err;
+            return renameChat(backend, { title: openTitle, firstMessage: prompt }, flags.title);
+          });
           row = (await readSidebar(backend)).chats.find((c) => c.selected) || row;
         } catch (err) {
           renameError = err.message;

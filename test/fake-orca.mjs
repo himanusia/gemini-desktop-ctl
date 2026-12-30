@@ -234,6 +234,7 @@ export class FakeGemini {
   async handle(method, p) {
     this.calls.push({ method, root: p?.rootElementIndex ?? null });
     await this.onCall?.(method, p, this.calls.length);
+    if (method === 'test.rename' && this.namedLate) [this.open.title, this.namedLate] = [this.namedLate, null];
     if (method === 'test.rename') return void (this.renaming = this.renameShows || this.open.title);
     if (method === 'status.get') return { appVersion: 'test' };
     if (method === 'computer.listWindows') return { windows: [{ id: WINDOW_ID, title: 'Gemini', width: 1800, height: 1130 }] };

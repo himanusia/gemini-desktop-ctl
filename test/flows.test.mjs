@@ -486,6 +486,14 @@ test('spawn connects known folders before the message and gives the chat its own
   assert.equal(env.app.open.title, 'Alpha');
 });
 
+test('spawn keeps its title when Gemini names the chat at the same moment', async (t) => {
+  const env = await setup(t, { chats: [ALPHA], open: 'Alpha', replyAfterMs: 4000 });
+  env.app.namedLate = 'Counting numbers';
+  const { json } = await env.ctl('spawn', '--name', 'w1', '--title', 'unit 3', 'count to three');
+  assert.equal(json.agent.chatTitle, 'unit 3', json.renameError);
+  assert.equal(json.renameError, undefined);
+});
+
 test('rename-chat refuses a taken title and leaves the box closed when it fails', async (t) => {
   const env = await setup(t, { chats: [ALPHA, BETA], open: 'Alpha' });
   assert.equal((await env.ctl('rename-chat', 'Beta', 'Alpha')).code, 1);

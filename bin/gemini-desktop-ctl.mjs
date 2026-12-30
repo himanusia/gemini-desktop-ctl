@@ -535,6 +535,29 @@ async function clickMenuButton(backend, index) {
   return getSnapshot(backend);
 }
 
+/** Closes the open menu without a key press, which Orca refuses while the app is in front. */
+async function closeMenu(backend) {
+  const open = async () => (await getSnapshot(backend)).nodes.some((n) => n.role === 'menu' && /^item\b/.test(n.label));
+  if (!(await open())) return;
+  const script = `with timeout of 20 seconds
+tell application "System Events" to tell process "Gemini"
+set g to value of attribute "AXFocusedUIElement"
+repeat 8 times
+if role of g is "AXMenu" then
+perform action "AXCancel" of g
+return
+end if
+set g to value of attribute "AXParent" of g
+end repeat
+end tell
+end timeout`;
+  try {
+    execFileSync('osascript', ['-e', script], { stdio: 'pipe', timeout: 25000 });
+  } catch {}
+  await sleep(300);
+  if (await open()) await backend.pressKey('Escape');
+}
+
 const expandHome = (p) => path.resolve(p.replace(/^~(?=\/|$)/, os.homedir()));
 
 /**
@@ -553,8 +576,7 @@ async function connectFolders(backend, folders) {
     const item = menu.nodes.find((n) => n.role === 'menu' && expandHome(n.label.match(/, Value: ([~/][^\n]*?)(, Secondary Actions:.*)?$/)?.[1] || '/') === folder);
     if (item) await clickMenuButton(backend, item.index);
     else missing.push(folder);
-    if (!item || (await getSnapshot(backend)).nodes.some((n) => n.role === 'menu' && /^item\b/.test(n.label))) await backend.pressKey('Escape');
-    await sleep(300);
+    await closeMenu(backend);
   }
   return missing;
 }
